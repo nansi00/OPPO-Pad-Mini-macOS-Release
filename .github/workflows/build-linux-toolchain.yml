@@ -1,0 +1,44 @@
+name: Build UniXNU Linux Toolchain (Ubuntu 24.04)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Clone UniXNU at pinned commit 46e7331
+        run: |
+          git clone https://github.com/UniXNU/UniXNU.git /tmp/UniXNU
+          git -C /tmp/UniXNU checkout 46e7331
+
+      - name: Build /opt/unixnu-linux toolchain
+        run: |
+          sudo python3 /tmp/UniXNU/scripts/linux/setup-toolchain.py /opt/unixnu-linux -j "$(nproc)"
+          ls -la /opt/unixnu-linux /opt/unixnu-linux/llvm/bin /opt/unixnu-linux/CommandLineTools/usr/bin /opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin
+
+      - name: Pack toolchain + /usr/bin shims
+        run: |
+          sudo apt-get install -y zstd
+          mkdir -p /tmp/pkg/usr-bin
+          cp -a /usr/bin/xcrun /usr/bin/plutil /usr/bin/codesign /tmp/pkg/usr-bin/
+          tar -C / -cf - opt/unixnu-linux | zstd -T0 -6 -o /tmp/pkg/unixnu-linux-ubuntu2404.tar.zst
+          tar -C /tmp/pkg -cf /tmp/pkg/usr-bin-shims.tar usr-bin
+          sha256sum /tmp/pkg/unixnu-linux-ubuntu2404.tar.zst /tmp/pkg/usr-bin-shims.tar > /tmp/pkg/SHA256SUMS.txt
+          ls -lh /tmp/pkg/
+
+      - name: Upload toolchain artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-linux-ubuntu2404-46e7331
+          path: |
+            /tmp/pkg/unixnu-linux-ubuntu2404.tar.zst
+            /tmp/pkg/usr-bin-shims.tar
+            /tmp/pkg/SHA256SUMS.txt
+          retention-days: 14
