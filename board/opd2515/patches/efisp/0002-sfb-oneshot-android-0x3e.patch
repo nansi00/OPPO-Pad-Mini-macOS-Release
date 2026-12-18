@@ -1,0 +1,94 @@
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+index 1fbdf70..9621782 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+@@ -229,6 +229,7 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+   {
+     UINT8   MenuRequested = 0;
+     BOOLEAN AutoFastboot = FALSE;
++    BOOLEAN AutoNormalBoot = FALSE;
+ 
+     /*
+      * One-shot software trigger for GBL Fastboot (OPD2515):
+@@ -244,15 +245,20 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+                                            (VOID **)&RstIf)) &&
+           RstIf != NULL &&
+           RstIf->Revision >= EFI_RESETREASON_PROTOCOL_REVISION &&
+-          !EFI_ERROR (RstIf->GetResetReason (RstIf, &ResetReason, NULL, NULL)) &&
+-          ResetReason == 0x3d) {
+-        (VOID)RstIf->ClearResetReason (RstIf);
+-        AutoFastboot = TRUE;
+-        DEBUG ((EFI_D_INFO, "SFB: one-shot reset_reason=0x3d -> direct fastboot\n"));
++          !EFI_ERROR (RstIf->GetResetReason (RstIf, &ResetReason, NULL, NULL))) {
++        if (ResetReason == 0x3d) {
++          (VOID)RstIf->ClearResetReason (RstIf);
++          AutoFastboot = TRUE;
++          DEBUG ((EFI_D_INFO, "SFB: one-shot reset_reason=0x3d -> direct fastboot\n"));
++        } else if (ResetReason == 0x3e) {
++          (VOID)RstIf->ClearResetReason (RstIf);
++          AutoNormalBoot = TRUE;
++          DEBUG ((EFI_D_INFO, "SFB: one-shot reset_reason=0x3e -> direct Normal Boot\n"));
++        }
+       }
+     }
+ 
+-    if (!AutoFastboot) {
++    if (!AutoFastboot && !AutoNormalBoot) {
+       /*
+        * Scan for Volume Up held at power-on FIRST, before any other init disturbs
+        * the console input. WaitForVolumeUpKey flushes stale input and then waits
+@@ -277,6 +283,9 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+ 
+     if (AutoFastboot) {
+       SfbShowFastbootMode ();
++    } else if (AutoNormalBoot && SfbLaunchNormalBootEntry ()) {
++      /* Launched Normal Boot; only falls through if it returned. */
++      SfbShowFastbootMode ();
+     } else {
+       if (!MenuRequested) {
+         /* No menu key: boot the saved default. This does not return on success;
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbEntries.c b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbEntries.c
+index 57b86ad..246d5c4 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbEntries.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbEntries.c
+@@ -1130,3 +1130,26 @@ SfbLaunchDefaultEntry (VOID)
+   return HasDefault;
+ }
+ 
++
++BOOLEAN
++SfbLaunchNormalBootEntry (VOID)
++{
++  SFB_MENU_STATE  Menu;
++  UINTN           Index;
++  BOOLEAN         Found = FALSE;
++
++  SfbBuildMenu (&Menu);
++  for (Index = 0; Index < Menu.Count; Index++) {
++    if (Menu.Entry[Index].Kind == SfbEntryEfiFile &&
++        (StrStr (Menu.Entry[Index].Path, L"ABL_normal.efi") != NULL ||
++         StrCmp (Menu.Entry[Index].Desc, L"Normal Boot") == 0)) {
++      Found = TRUE;
++      DEBUG ((EFI_D_INFO, "SFB: one-shot 0x3e launching '%s' (%s)\n",
++              Menu.Entry[Index].Desc, Menu.Entry[Index].Path));
++      SfbLaunchEntry (&Menu.Entry[Index], FALSE, FALSE);
++      break;
++    }
++  }
++  SfbFreeMenu (&Menu);
++  return Found;
++}
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbMenu.h b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbMenu.h
+index 81b553b..bac79ee 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbMenu.h
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbMenu.h
+@@ -301,6 +301,9 @@ SfbLoadDriver (IN EFI_HANDLE Volume, IN CONST CHAR16 *Path);
+ BOOLEAN
+ SfbLaunchDefaultEntry (VOID);
+ 
++BOOLEAN
++SfbLaunchNormalBootEntry (VOID);
++
+ /* Fill in an entry describing PathOnVolume on Volume. */
+ EFI_STATUS
+ SfbMakeFileEntry (IN EFI_HANDLE        Volume,
