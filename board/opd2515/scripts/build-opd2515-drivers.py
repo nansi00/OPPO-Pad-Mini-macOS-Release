@@ -40,6 +40,7 @@ ABI_PATH = Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')
 AES_ABI_PATH = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
 ETH_ABI_PATH = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
 HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
+XHCI_ABI_PATH = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
 BASE = abi.get('base_slots', 168)
 slide = int(abi['collection_slide'], 16)
@@ -389,13 +390,81 @@ nld_patches = [
         'extern volatile uint32_t opd2515_fb_perf_active;\n'
         'extern void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs, uint32_t latchUsDur, uint64_t contentHash, bool pendingTimeout, bool readErr);\n'
         'extern void opd2515_fb_notify_blank_suppressed(void);\n'
+        'extern int opd2515_buttons_is_screen_off(void);\n'
+        'extern int opd2515_buttons_is_sleep_paced(void);\n'
         'extern bool opd2515_gpu_agx_up(void);\n'
         'extern bool opd2515_dpu_direct_start(void);\n'
         'extern bool opd2515_dpu_flip(uint32_t iova, uint32_t stride);\n'
         'extern bool opd2515_dpu_flushed(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
+        'extern uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs);\n'
+        'extern volatile uint32_t opd2515_ui_vrr_en;\n'
         '}',
+    ),
+    (
+        '    void startVsync() {',
+        '''    // Only delay the next validated, non-blank transfer. The timer
+    // re-reads the head on the framebuffer work loop and owns no swap.
+    IOTimerEventSource *sleepFrameTimer=nullptr;
+    uint64_t sleepRetiredUs=0;
+    static void sleepFrameFired(OSObject *owner,IOTimerEventSource *timer) {
+        auto *d=static_cast<NativeLegacyDisplay *>(owner);
+        if(timer==d->sleepFrameTimer && d->primary)d->kickSwapQueue();
+    }
+    void startVsync() {''',
+    ),
+    (
+        '        nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);',
+        '''        sleepFrameTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::sleepFrameFired);
+        if(sleepFrameTimer && loop->addEventSource(sleepFrameTimer)!=kIOReturnSuccess)
+            OSSafeReleaseNULL(sleepFrameTimer);
+        nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);''',
+    ),
+    (
+        '    void stopVsync() {',
+        '''    void stopVsync() {
+        if(sleepFrameTimer) {
+            sleepFrameTimer->cancelTimeout();
+            if(auto *loop=getWorkLoop())loop->removeEventSource(sleepFrameTimer);
+            OSSafeReleaseNULL(sleepFrameTimer);
+        }
+        sleepRetiredUs=0;''',
+    ),
+    (
+        '        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;',
+        '''        if(sleepFrameTimer)sleepFrameTimer->cancelTimeout();
+        sleepRetiredUs=0;
+        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;''',
+    ),
+    (
+        '    void tryStageNext() {',
+        '''    void tryStageNext() {
+        // All three direct-scanout entry points share this check. A staged
+        // frame would otherwise skip the screen-off pacing in kickOnce().
+        if(opd2515_buttons_is_sleep_paced())return;''',
+    ),
+    (
+        '    void armLatchTimer(bool initial) {',
+        '''    void armLatchTimer(bool initial) {
+        // With DSI asleep a flush can stay pending for the entire 50 ms
+        // latch window. Keep the existing deadline and completion checks.
+        if(initial && latchTimer && opd2515_buttons_is_sleep_paced() &&
+           latchTimer->setTimeoutUS(44000)==kIOReturnSuccess)return;''',
+    ),
+    (
+        '        native_legacy_retirement_observed(this);',
+        '''        sleepRetiredUs=opd2515_buttons_is_sleep_paced()?nowUs():0;
+        native_legacy_retirement_observed(this);''',
+    ),
+    (
+        '        if(!surface) {',
+        '''        if(surface && sleepFrameTimer && sleepRetiredUs) {
+            const auto waitUs=opd2515_disp::screenOffDelayUs(opd2515_buttons_is_sleep_paced(),sleepRetiredUs,nowUs());
+            if(waitUs && sleepFrameTimer->setTimeoutUS(opd2515_disp::screenOffTimerUs(waitUs))==kIOReturnSuccess)return;
+            sleepRetiredUs=0;
+        }
+        if(!surface) {''',
     ),
     (
         '    void startDirect() {\n'
@@ -432,6 +501,10 @@ nld_patches = [
         '            if(addedFence && fenceTimer){loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}\n'
         '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
         '            return;\n'
+        '        }\n'
+        '        if(!idlePaceTimer) {\n'
+        '            idlePaceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::idlePaceFired);\n'
+        '            if(idlePaceTimer && loop->addEventSource(idlePaceTimer)!=kIOReturnSuccess){OSSafeReleaseNULL(idlePaceTimer);}\n'
         '        }',
     ),
     (
@@ -754,6 +827,60 @@ nld_patches = [
         "        static const uint8_t name[18]={0,0,0,0xfc,0,'O','P','P','O',' ','P','a','d',' ','M','i','n','i'};",
     ),
     (
+        '    IOTimerEventSource *latchTimer=nullptr;',
+        '    IOTimerEventSource *latchTimer=nullptr;\n'
+        '    IOTimerEventSource *idlePaceTimer=nullptr;\n'
+        '    uint64_t lastIdlePaceAbs=0;\n'
+        '    bool idlePaceArmed=false;\n'
+        '    static void idlePaceFired(OSObject *owner,IOTimerEventSource *) {\n'
+        '        auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
+        '        d->idlePaceArmed=false;\n'
+        '        d->kickSwapQueue();\n'
+        '    }\n'
+        '    bool idlePaceDefer() {\n'
+        '        if(!idlePaceTimer)return false;\n'
+        '        const uint64_t now=mach_absolute_time();\n'
+        '        const uint32_t paceNs=opd2515_disp_idle_pace_ns(now);\n'
+        '        if(paceNs==0u || lastIdlePaceAbs==0ULL || now<=lastIdlePaceAbs)return false;\n'
+        '        uint64_t paceAbs=0ULL;\n'
+        '        nanoseconds_to_absolutetime(paceNs,&paceAbs);\n'
+        '        const uint64_t due=lastIdlePaceAbs+paceAbs;\n'
+        '        if(now>=due)return false;\n'
+        '        if(!idlePaceArmed){idlePaceArmed=true;idlePaceTimer->wakeAtTime(due);}\n'
+        '        return true;\n'
+        '    }',
+    ),
+    (
+        '        if(presentNotDue(next))return;',
+        '        if(presentNotDue(next))return;\n'
+        '        if(opd2515_disp_idle_pace_ns(mach_absolute_time())!=0u)return;',
+    ),
+    (
+        '        if(presentNotDue(request))return;',
+        '        if(presentNotDue(request))return;\n'
+        '        if(idlePaceDefer())return;',
+    ),
+    (
+        '        if(!retireSwap(request,true,confirmedTime))return;',
+        '        if(!retireSwap(request,true,confirmedTime))return;\n'
+        '        if(confirmedTime)lastIdlePaceAbs=confirmedTime;',
+    ),
+    (
+        '        if(hz<=60 || hz>240)return true;\n'
+        '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
+        '        const uint64_t interval=(1ull<<32)/hz;\n'
+        '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
+        '        words[0]=interval;words[1]=machTime;\n'
+        '        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}',
+        '        if(hz<24 || hz>240)return true;\n'
+        '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
+        '        const uint32_t vrr=__atomic_load_n(&opd2515_ui_vrr_en,__ATOMIC_ACQUIRE);\n'
+        '        const uint64_t interval=(1ull<<32)/hz;\n'
+        '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
+        '        words[0]=interval;words[1]=machTime;\n'
+        '        if(fixed || (locked==1 && vrr==0u)){words[2]=interval;words[3]=machTime;}',
+    ),
+    (
         '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
         '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
@@ -936,6 +1063,47 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      keyevents / 'NativeKeyStoreEvents.o', keyevents_late])
 
+# 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
+# discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
+require(BASE == 272 and abi['kernelcache_sha256'] ==
+        'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
+        'Backlight requires the reviewed 26C5035r kernel collection')
+bl_obj = BOARD_OUT / 'Opd2515Backlight.o'
+compile_cpp(KITS / 'Opd2515Backlight.cpp', bl_obj,
+            ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
+bl_raw = bl_obj.read_bytes()
+bl_symbols = object_symbols(bl_raw)
+bl_entries = object_vtable(bl_raw, bl_symbols, '__ZTV16Opd2515Backlight', BASE + 2)
+require(all(bl_entries[:-1]) and bl_entries[-1] is None, 'Backlight must have 273 slots')
+for index, (name, word) in enumerate(bl_entries[:-1]):
+    div = slots[index][1] if index < BASE else 0x652d
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == div,
+            f'Backlight ABI mismatch at {index} ({name})')
+    require('17AppleARMBacklight' not in name, f'Unexpected Apple hardware method {name}')
+bl_imports = {
+    '__ZN17AppleARMBacklight10gMetaClassE': 0xfffffe000cb11440,
+    '__ZN17AppleARMBacklight9metaClassE': 0xfffffe0007faf5e8,
+    '__ZN17AppleARMBacklightC2EPK11OSMetaClass': 0xfffffe0008ce9e74,
+    '__ZN17AppleARMBacklightD2Ev': 0xfffffe0008ce9f04,
+}
+bl_text, bl_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(n for n, _, k in bl_symbols if k == 1 and '17AppleARMBacklight' in n):
+    require(name in bl_imports, f'Unqualified backlight import {name}')
+    va = bl_imports[name] + slide
+    if name.endswith(('10gMetaClassE', '9metaClassE')):
+        bl_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        bl_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        bl_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+for stem, source in [('bl-bindings', bl_text), ('bl-addresses', bl_addresses)]:
+    write_if_changed(BOARD_OUT / f'{stem}.S', source)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+         BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
+bl_late = BOARD_OUT / 'Opd2515Backlight.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_Opd2515Backlight.cpp', bl_obj, bl_late])
+print('OPD2515 AppleARMBacklight: 273 ABI slots verified')
+
 # 4. SoftwareAES (NativeAES + SoftwareAesProbe bound to software-aes-26C5035r.json)
 AES_OUT = BOARD_OUT / 'software-aes'
 AES_OUT.mkdir(parents=True, exist_ok=True)
@@ -1098,6 +1266,8 @@ buttons_src = KITS / 'Opd2515Buttons.cpp'
 rtc_src = KITS / 'Opd2515Rtc.cpp'
 fastchg_src = KITS / 'Opd2515FastChg.cpp'
 penchg_src = KITS / 'Opd2515PenChg.cpp'
+usb_src = KITS / 'Opd2515Usb.cpp'
+lpm_src = KITS / 'Opd2515Lpm.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -1119,6 +1289,8 @@ board_tasks = [
     (compile_cpp, rtc_src, BOARD_OUT / 'Opd2515Rtc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, fastchg_src, BOARD_OUT / 'Opd2515FastChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, penchg_src, BOARD_OUT / 'Opd2515PenChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -1138,6 +1310,22 @@ bt_c_src = KITS / 'Opd2515Bluetooth.c'
 battery_src = KITS / 'Opd2515Battery.cpp'
 thermal_power_src = KITS / 'Opd2515ThermalPower.cpp'
 hwmon_src = KITS / 'Opd2515HwMon.cpp'
+try:
+    _repo_dir = Path(__file__).resolve().parents[3]
+    OPD_BUILD_SHA = subprocess.check_output(
+        ['git', '-C', str(_repo_dir), 'rev-parse', '--short=8', 'HEAD'],
+        stderr=subprocess.DEVNULL, text=True, timeout=5
+    ).strip() or 'unknown'
+    try:
+        OPD_BUILD_RELEASE = subprocess.check_output(
+            ['git', '-C', str(_repo_dir), 'describe', '--tags', '--abbrev=0'],
+            stderr=subprocess.DEVNULL, text=True, timeout=5
+        ).strip() or 'v0.2.3'
+    except Exception:
+        OPD_BUILD_RELEASE = 'v0.2.3'
+except Exception:
+    OPD_BUILD_SHA = 'unknown'
+    OPD_BUILD_RELEASE = 'v0.2.3'
 vfs_fw_src = KITS / 'Opd2515VfsFw.c'
 video_probe_src = KITS / 'Opd2515VideoProbe.cpp'
 sensors_src = KITS / 'Opd2515Sensors.cpp'
@@ -1212,7 +1400,9 @@ board_tasks += [
     (compile_cpp, thermal_power_src, BOARD_OUT / 'Opd2515ThermalPower.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, hwmon_src, BOARD_OUT / 'Opd2515HwMon.o',
-     ('-I', str(KITS), '-mgeneral-regs-only'), True),
+     ('-I', str(KITS), '-mgeneral-regs-only',
+      f'-DOPD2515_BUILD_SHA="{OPD_BUILD_SHA}"',
+      f'-DOPD2515_BUILD_RELEASE="{OPD_BUILD_RELEASE}"'), True),
     (compile_bsd_c, vfs_fw_src, BOARD_OUT / 'Opd2515VfsFw.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, video_probe_src, BOARD_OUT / 'Opd2515VideoProbe.o', iris_cpp_incs, True),
@@ -1321,6 +1511,69 @@ touch_hid_late = HID_OUT / 'Opd2515TouchHid.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_Opd2515TouchHid.cpp', HID_OUT / 'Opd2515TouchHid.o', touch_hid_late])
 print(f'TouchHID: {len(hid_used)} original IOHIDDevice bindings, {hid_vt} matches {len(hid_slots)} diversities')
+
+# 4e. Phase A1.2 macOS 27.3 AppleUSBXHCI Host (Opd2515XhciHost, verified against usb-xhci-26C5035r.json)
+XHCI_OUT = ROOT / 'build/opd2515-xhci'
+XHCI_OUT.mkdir(parents=True, exist_ok=True)
+xhci_abi = json.loads(XHCI_ABI_PATH.read_text())
+require(xhci_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'XHCI ABI matches kernelcache')
+xhci_src = KITS / 'Opd2515XhciHost.cpp'
+compile_cpp(xhci_src, XHCI_OUT / 'Opd2515XhciHost.o',
+            ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
+xhci_raw = (XHCI_OUT / 'Opd2515XhciHost.o').read_bytes()
+xhci_found = object_symbols(xhci_raw)
+xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+xhci_pure = int(xhci_abi['pure_target'], 16)
+xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
+xhci_family = ('12AppleUSBXHCI',)
+xhci_used = {n for n, _, k in xhci_found if k == 1 and any(c in n for c in xhci_family)}
+xhci_vt = '__ZTV15Opd2515XhciHost'
+xhci_own = ('__ZN15Opd2515XhciHost', '__ZNK15Opd2515XhciHost')
+xhci_entries = object_vtable(xhci_raw, xhci_found, xhci_vt, len(xhci_slots) + 1)
+require(all(xhci_entries[:len(xhci_slots)]) and xhci_entries[len(xhci_slots)] is None,
+        f'{xhci_vt}: exactly the {len(xhci_slots)} AppleUSBXHCI entries')
+xhci_by_div = {}
+for idx, (_, div) in enumerate(xhci_slots):
+    xhci_by_div.setdefault(div, []).append(idx)
+xhci_override_slot = {}
+for i, (name, word) in enumerate(xhci_entries[:len(xhci_slots)]):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
+            f'{xhci_vt} slot {i} ({name}) signed with original diversity {xhci_slots[i][1]:#x}')
+    if name.startswith(xhci_own):
+        xhci_override_slot[name[len(xhci_own[0]) if name.startswith(xhci_own[0]) else len(xhci_own[1]):]] = i
+    elif any(c in name for c in xhci_family):
+        require(xhci_slots[i][0] != xhci_pure, f'{xhci_vt} slot {i}: abstract original slot is implemented')
+        require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide,
+                f'{xhci_vt} slot {i} ({name}) is the original entry')
+    else:
+        require(i < BASE, f'{xhci_vt} slot {i} ({name}) is a kernel method within IOService slots')
+for name in sorted(xhci_used - set(xhci_bindings)):
+    tail = next((name[len(q):] for q in ('__ZN12AppleUSBXHCI', '__ZNK12AppleUSBXHCI') if name.startswith(q)), None)
+    if tail in xhci_override_slot:
+        xhci_bindings[name] = xhci_slots[xhci_override_slot[tail]][0] + slide
+    else:
+        matches = xhci_by_div.get(discriminator(name[1:]), [])
+        if len(matches) == 1:
+            xhci_bindings[name] = xhci_slots[matches[0]][0] + slide
+xhci_used.update(e[0] for e in xhci_entries[:len(xhci_slots)]
+                 if not e[0].startswith(xhci_own) and any(c in e[0] for c in xhci_family))
+require(not (xhci_used - set(xhci_bindings)), f'XHCI imports bound: {sorted(xhci_used - set(xhci_bindings))}')
+xhci_text, xhci_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(xhci_used):
+    va = xhci_bindings[name]
+    if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+        xhci_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        xhci_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        xhci_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+write_if_changed(XHCI_OUT / 'xhci-bindings.S', xhci_text)
+write_if_changed(XHCI_OUT / 'xhci-addresses.S', xhci_addresses)
+for stem in ('xhci-bindings', 'xhci-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', XHCI_OUT / f'{stem}.S', '-o', XHCI_OUT / f'{stem}.o'])
+xhci_late = XHCI_OUT / 'Opd2515XhciHost.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_Opd2515XhciHost.cpp', XHCI_OUT / 'Opd2515XhciHost.o', xhci_late])
+print(f'XHCI: {len(xhci_used)} original AppleUSBXHCI bindings, {xhci_vt} matches {len(xhci_slots)} diversities')
 
 board_dir = KITS.resolve().parent
 repo_root = board_dir.parents[1] if len(board_dir.parents) > 1 else ROOT
@@ -1628,6 +1881,8 @@ objects = [
     BOARD_OUT / 'Opd2515Rtc.o',
     BOARD_OUT / 'Opd2515FastChg.o',
     BOARD_OUT / 'Opd2515PenChg.o',
+    BOARD_OUT / 'Opd2515Usb.o',
+    BOARD_OUT / 'Opd2515Lpm.o',
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',
@@ -1637,6 +1892,7 @@ objects = [
     BOARD_OUT / 'Opd2515WifiAwdl.o',
     BOARD_OUT / 'Opd2515BtService.o',
     BOARD_OUT / 'Opd2515Bluetooth.o',
+    bl_late, BOARD_OUT / 'bl-bindings.o', BOARD_OUT / 'bl-addresses.o',
     battery_late,
     BOARD_OUT / 'Opd2515ThermalPower.o',
     BOARD_OUT / 'Opd2515HwMon.o',
@@ -1654,6 +1910,9 @@ objects = [
     touch_hid_late,
     HID_OUT / 'hid-bindings.o',
     HID_OUT / 'hid-addresses.o',
+    xhci_late,
+    XHCI_OUT / 'xhci-bindings.o',
+    XHCI_OUT / 'xhci-addresses.o',
     *([gpu_fw_obj] if gpu_fw_obj is not None else []),
     *([wifi_bdf_obj] if wifi_bdf_obj is not None else []),
     base_late,
@@ -1751,6 +2010,7 @@ sources = [
     hwmon_src,
     KITS / 'Opd2515HwMon.h',
     KITS / 'Opd2515TelemetryProto.h',
+    KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',

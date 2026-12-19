@@ -427,10 +427,16 @@ struct ApSecurityInfo {
     bool    mfpr;
     bool    hasH2e;
     bool    hasVht80;
-    bool    hasHe;
-    bool    hasHe160;
-    uint8_t vhtCcfs0;
-    uint8_t vhtCcfs1;
+    bool     hasHe;
+    bool     hasHe160;
+    bool     hasHeCap;
+    bool     hasHeOp;
+    uint32_t heMacCap0;  // AP HE MAC Cap Info bytes 0..3
+    uint16_t heMacCap1;  // AP HE MAC Cap Info bytes 4..5
+    uint32_t hePhyCap[3];// AP HE PHY Cap Info bytes 0..10 (11B packed LE)
+    uint32_t heOps;      // AP HE Operation Parameters (24b) + BSS Color Info (8b)
+    uint8_t  vhtCcfs0;
+    uint8_t  vhtCcfs1;
 };
 
 inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
@@ -482,10 +488,23 @@ inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
                 if (diff == 8 || diff == -8) hasVhtOp160 = true;
             }
         } else if (tag == 255u && elen >= 1u) {
-            if (b[0] == 35u && elen >= 22u) { // HE Capabilities
-                info.hasHe = true;
+            if (b[0] == 35u && elen >= 22u) { // HE Capabilities (1B ext + 6B MAC + 11B PHY + >=4B MCS)
+                info.hasHe    = true;
+                info.hasHeCap = true;
+                info.heMacCap0 = static_cast<uint32_t>(b[1]) | (static_cast<uint32_t>(b[2]) << 8) |
+                                 (static_cast<uint32_t>(b[3]) << 16) | (static_cast<uint32_t>(b[4]) << 24);
+                info.heMacCap1 = static_cast<uint16_t>(static_cast<uint16_t>(b[5]) | (static_cast<uint16_t>(b[6]) << 8));
+                info.hePhyCap[0] = static_cast<uint32_t>(b[7]) | (static_cast<uint32_t>(b[8]) << 8) |
+                                   (static_cast<uint32_t>(b[9]) << 16) | (static_cast<uint32_t>(b[10]) << 24);
+                info.hePhyCap[1] = static_cast<uint32_t>(b[11]) | (static_cast<uint32_t>(b[12]) << 8) |
+                                   (static_cast<uint32_t>(b[13]) << 16) | (static_cast<uint32_t>(b[14]) << 24);
+                info.hePhyCap[2] = static_cast<uint32_t>(b[15]) | (static_cast<uint32_t>(b[16]) << 8) |
+                                   (static_cast<uint32_t>(b[17]) << 16);
                 // HE PHY Cap Info byte 0 (at b+7): bit 3 (0x08) = 160 MHz in 5 GHz
                 if (b[7] & 0x08u) hasHeCap160 = true;
+            } else if (b[0] == 36u && elen >= 7u) { // HE Operation
+                info.hasHeOp = true;
+                info.heOps = static_cast<uint32_t>(b[1]) | (static_cast<uint32_t>(b[2]) << 8) | (static_cast<uint32_t>(b[3]) << 16) | (static_cast<uint32_t>(b[4]) << 24);
             }
         }
         o += 2u + elen;
@@ -685,14 +704,21 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
         }
     }
 
-    // IE 255 ext 35: HE Capabilities (802.11ax 2x2 MCS 0..11, <=80 MHz + optional 160 MHz)
+    // IE 255 ext 35: HE Capabilities (IEEE 802.11ax Table 9-322b/c, 2x2 MCS 0..11, <=80 MHz + optional 160 MHz)
     if (he) {
-        static const uint8_t kHeMac[6] = { 0x05u, 0x00u, 0x18u, 0x00u, 0x00u, 0x00u };
+        // HE MAC Cap (6B): B0 (+HTC HE) | B19..B20=1 (Max A-MPDU Length Exponent Ext)
+        static const uint8_t kHeMac[6] = { 0x01u, 0x00u, 0x08u, 0x00u, 0x00u, 0x00u };
+        // HE PHY Cap (11B):
+        //   byte 0: B1=40M(2.4G), B2=40/80M(5G), B3=160M(5G)
+        //   byte 1: B13 (0x20) = LDPC Coding in Payload (required for >20 MHz / MCS 10..11 HE PPDUs),
+        //           B14 (0x40) = HE SU PPDU with 1x HE-LTF + 0.8 us GI
+        //   byte 2: B17 (0x02) = NDP with 4x HE-LTF + 3.2 us GI
+        //   byte 4: B32 (0x01) = SU Beamformee
         uint8_t hePhy[11] = {
-            static_cast<uint8_t>(useHe160 ? 0x0eu : (is5Ghz ? 0x04u : 0x02u)), // ch width: 40/80/160MHz 5G or 40MHz 2G
-            0x02u, // LDPC coding in payload
-            0x22u, // HE SU PPDU 1x LTF + 0.8us GI
-            0x80u, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            static_cast<uint8_t>(useHe160 ? 0x0cu : (is5Ghz ? 0x04u : 0x02u)),
+            0x60u,
+            0x02u,
+            0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
         };
         const uint8_t mcsBytes = useHe160 ? 8u : 4u;
         out[p++] = 255u;
@@ -857,7 +883,7 @@ struct Wpa2Session {
     uint8_t akmSuite;     // kRsnAkmPsk (2), kRsnAkmPskSha256 (6), or kRsnAkmSae (8)
     bool    pmfEnabled;
     bool    h2eEnabled;
-    bool    useSha256;    // true for AKM 6 (PSK-SHA256) or AKM 8 (WPA3-SAE)
+    bool    useSha256;    // PTK derivation only; the EAPOL MIC is selected by AKM
     uint8_t gtkRsc[8];
     uint8_t igtk[16];     // 16B BIP-CMAC-128 IGTK (802.11w PMF)
     uint8_t igtkKeyIdx;   // 4 or 5
@@ -879,7 +905,7 @@ struct EapolAction {
 };
 
 // Key Info bit definitions (IEEE 802.11i)
-constexpr uint16_t kKeyInfoVerMask  = 0x0007u; // 2 = HMAC-SHA1-128, 3 = AES-128-CMAC, 0 = AKM-defined (SAE=HMAC-SHA256-128)
+constexpr uint16_t kKeyInfoVerMask  = 0x0007u; // 2 = HMAC-SHA1-128, 3 = AES-128-CMAC, 0 = AKM-defined (SAE=AES-128-CMAC)
 constexpr uint16_t kKeyInfoPairwise = 0x0008u;
 constexpr uint16_t kKeyInfoInstall  = 0x0040u;
 constexpr uint16_t kKeyInfoAck      = 0x0080u;
@@ -933,12 +959,43 @@ inline bool extractIgtkFromKeyData(const uint8_t *kd, size_t kdLen, uint8_t igtk
     return false;
 }
 
-inline void computeEapolMic(bool useSha256, const uint8_t kck[16],
+// RFC 4493, sections 2.3 and 2.4. Double a big-endian CMAC subkey.
+inline void cmacDouble(uint8_t block[16]) {
+    unsigned carry = 0;
+    for (int i = 15; i >= 0; --i) {
+        const unsigned v = (static_cast<unsigned>(block[i]) << 1) | carry;
+        block[i] = static_cast<uint8_t>(v);
+        carry = v >> 8;
+    }
+    block[15] ^= static_cast<uint8_t>(0x87u & (0u - carry));
+}
+
+__attribute__((noinline))
+inline void aes128Cmac(const uint8_t key[16], const uint8_t *data, size_t len, uint8_t out[16]) {
+    uint8_t rk[176], subkey[16] = {}, state[16] = {};
+    aes128ExpandKey(key, rk);
+    aes128EncryptBlock(rk, subkey, subkey);
+    cmacDouble(subkey);  // K1
+    while (len > 16u) {
+        for (unsigned i = 0; i < 16u; ++i) state[i] ^= data[i];
+        aes128EncryptBlock(rk, state, state);
+        data += 16u;
+        len -= 16u;
+    }
+    for (size_t i = 0; i < len; ++i) state[i] ^= data[i];
+    if (len < 16u) {
+        state[len] ^= 0x80u;
+        cmacDouble(subkey);  // K2 for a padded final block, including empty input
+    }
+    for (unsigned i = 0; i < 16u; ++i) state[i] ^= subkey[i];
+    aes128EncryptBlock(rk, state, out);
+}
+
+inline void computeEapolMic(uint8_t akmSuite, const uint8_t kck[16],
                             const uint8_t *eapol, size_t len, uint8_t micOut[16]) {
-    if (useSha256) {
-        uint8_t d[32];
-        opd2515_sae::hmacSha256(kck, 16u, eapol, len, nullptr, 0u, d);
-        memcpy(micOut, d, 16u);
+    // SAE (descriptor version 0) and PSK-SHA256 (version 3) use AES-CMAC.
+    if (akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256) {
+        aes128Cmac(kck, eapol, len, micOut);
     } else {
         uint8_t d[20];
         hmacSha1(kck, 16u, eapol, len, nullptr, 0u, d);
@@ -974,6 +1031,17 @@ inline bool extractGtkFromKeyData(const uint8_t *kd, size_t kdLen, uint8_t gtkOu
         }
     }
     return false;
+}
+
+// IEEE 802.11i GTK KDE lays out a 32-byte TKIP key as [TK 16B][Auth-TX MIC 8B][Auth-RX MIC 8B].
+// QCA WMI_VDEV_INSTALL_KEY (target_if_crypto_set_key @ 0x40638) expects [TK 16B][STA-TX MIC 8B][STA-RX MIC 8B],
+// so a STA must swap bytes [16..23] <-> [24..31]. Safe when dst == src.
+inline void swapTkipMicForSta(uint8_t dst[32], const uint8_t src[32]) {
+    if (dst != src) memcpy(dst, src, 16u);
+    uint8_t tmp[8];
+    memcpy(tmp, src + 16u, 8u);
+    memcpy(dst + 16u, src + 24u, 8u);
+    memcpy(dst + 24u, tmp, 8u);
 }
 
 // Process an incoming Ethernet frame with EtherType 0x888e (EAPOL-Key).
@@ -1039,7 +1107,7 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
         memcpy(eo + 99u, scratch, ieLen);
 
         uint8_t mic[16];
-        computeEapolMic(s->useSha256, s->ptk, eo, 4u + 95u + ieLen, mic);
+        computeEapolMic(s->akmSuite, s->ptk, eo, 4u + 95u + ieLen, mic);
         memcpy(eo + 81u, mic, 16u);
 
         act.sendReply = true;
@@ -1054,7 +1122,7 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
         memcpy(scratch, eapol, eapolTotal);
         memset(scratch + 81u, 0, 16u); // zero MIC field before verifying
         uint8_t expectMic[16];
-        computeEapolMic(s->useSha256, s->ptk, scratch, eapolTotal, expectMic);
+        computeEapolMic(s->akmSuite, s->ptk, scratch, eapolTotal, expectMic);
         uint8_t diff = 0u;
         for (unsigned k = 0; k < 16u; ++k) diff |= static_cast<uint8_t>(expectMic[k] ^ eapol[81u + k]);
         if (diff != 0u) {
@@ -1109,7 +1177,7 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
         wrBe16(eo + 97u, 0u);            // Key Data Length = 0
 
         uint8_t mic[16];
-        computeEapolMic(s->useSha256, s->ptk, eo, 4u + 95u, mic);
+        computeEapolMic(s->akmSuite, s->ptk, eo, 4u + 95u, mic);
         memcpy(eo + 81u, mic, 16u);
 
         act.sendReply = true;

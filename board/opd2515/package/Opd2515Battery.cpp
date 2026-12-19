@@ -29,6 +29,7 @@
 
 extern "C" {
 #include "Opd2515FastChg.h"
+#include "Opd2515Usb.h"
 #include <pexpert/pexpert.h>
 void sm8845_usbcon_printf(const char *fmt, ...);
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
@@ -52,6 +53,39 @@ constexpr uint32_t kRingSlots       = 16u;
 constexpr uint32_t kMaxMsg          = OPD2515_GLINK_MAX_MSG;
 constexpr uint32_t kReqTimeoutMs    = 1500u;
 constexpr uint32_t kRefreshMs       = 5000u;
+constexpr uint32_t kMaxGlinkOwners  = 4u;
+
+struct PmicGlinkOwnerSlot {
+    uint32_t            owner;
+    OpdPmicGlinkStateCb onState;
+    OpdPmicGlinkRxCb    onRx;
+    void               *ctx;
+};
+
+static PmicGlinkOwnerSlot gGlinkOwners[kMaxGlinkOwners] = {};
+static volatile uint32_t  gGlinkOwnerLock = 0u;
+
+static inline void glinkOwnerLock() {
+    while (__atomic_exchange_n(&gGlinkOwnerLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static inline void glinkOwnerUnlock() {
+    __atomic_store_n(&gGlinkOwnerLock, 0u, __ATOMIC_RELEASE);
+}
+
+static void notifyGlinkOwnersState(int up) {
+    PmicGlinkOwnerSlot snap[kMaxGlinkOwners];
+    glinkOwnerLock();
+    memcpy(snap, gGlinkOwners, sizeof(snap));
+    glinkOwnerUnlock();
+    for (uint32_t i = 0; i < kMaxGlinkOwners; ++i) {
+        if (snap[i].owner != 0u && snap[i].onState) {
+            snap[i].onState(snap[i].ctx, up);
+        }
+    }
+}
 
 // SM8845P (Alor) / OPD2515 PMIC-GLINK BATTMGR property IDs (verified live via `rproc bat scan` on Boot #50)
 enum BatProp : uint32_t {
@@ -131,7 +165,10 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t refreshReq = 0, probeSuspReq = 0, probeOutSuspReq = 0;
     volatile uint32_t chgSuspReqSec = 0, chgResumeReq = 0, chgSuspActive = 0;
     volatile uint32_t chgLimitSetReq = 0, chgLimitReqEn = 0, chgLimitReqPct = 80u, chgLimitPaused = 0;
-    volatile uint32_t oemGetReq = 0, oemGetProp = 0;
+    volatile uint32_t oemGetReq = 0, oemGetProp = 0, oemGetPendingProp = 0xffffffffu;
+    volatile uint32_t oemGetSeq = 0, oemSetSeq = 0, pdoSeq = 0;
+    volatile int32_t  lastSoccpSetRes = -1;
+    volatile uint32_t lastSoccpSetLen = 0;
     struct OemSetItem { uint32_t prop; int32_t val; };
     static constexpr uint32_t kOemSetQCap = 8u;
     OemSetItem oemSetQ[kOemSetQCap];
@@ -139,8 +176,8 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t pdoReq = 0;
     uint32_t pdoCache[opd2515_fastchg::kPpsMaxPdos];
     uint32_t pdoCount = 0, pdoVmax = 0, pdoImax = 0, pdoValid = 0;
-    uint32_t lastSoccpProp = 0xffffffffu;
-    int32_t  lastSoccpVal = 0, lastSoccpRes = -1;
+    volatile uint32_t lastSoccpProp = 0xffffffffu;
+    volatile int32_t  lastSoccpVal = 0, lastSoccpRes = -1;
     int32_t  oemTempCentiC = 0;
     volatile uint32_t oemTempValid = 0;
     volatile uint32_t fcActive = 0, fcVbusMv = 0, fcIbusMa = 0;
@@ -358,10 +395,12 @@ class Opd2515Battery : public IOPMPowerSource {
                 sendEnableNotif();
                 beginCycle();
                 refreshTimer->setTimeoutMS(kRefreshMs);
+                notifyGlinkOwnersState(1);
             } else if (!up && wasUp) {
                 wasUp = false;
                 inFlight = false;
                 reqTimer->cancelTimeout();
+                notifyGlinkOwnersState(0);
             }
         }
         if (__atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
@@ -448,9 +487,22 @@ class Opd2515Battery : public IOPMPowerSource {
         const uint32_t owner = le32(msg + 0);
         const uint32_t type  = le32(msg + 4);
         const uint32_t op    = le32(msg + 8);
-        if (owner != kBattmgrOwner) return;
+        if (owner != kBattmgrOwner) {
+            PmicGlinkOwnerSlot match = {};
+            glinkOwnerLock();
+            for (uint32_t i = 0; i < kMaxGlinkOwners; ++i) {
+                if (gGlinkOwners[i].owner == owner && gGlinkOwners[i].onRx) {
+                    match = gGlinkOwners[i];
+                    break;
+                }
+            }
+            glinkOwnerUnlock();
+            if (match.onRx) match.onRx(match.ctx, msg, len);
+            return;
+        }
         if (op == kOpNotification) {
             rxNotif++;
+            if (len >= 16u) opd2515_usb_on_battmgr_notif(le32(msg + 12));
             beginCycle();
             return;
         }
@@ -458,6 +510,7 @@ class Opd2515Battery : public IOPMPowerSource {
         if (op == opd2515_fastchg::kOpPpsReadBuf) {
             if (opd2515_fastchg::parsePpsReadBufResp(msg, len, pdoCache, &pdoCount, &pdoVmax, &pdoImax)) {
                 __atomic_store_n(&pdoValid, 1u, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&pdoSeq, 1u, __ATOMIC_ACQ_REL);
                 sm8845_usbcon_printf("[bat] PDO reply op=0x10004 len=%u cnt=%u vmax=%u imax=%u\r\n",
                                      len, pdoCount, pdoVmax, pdoImax);
             }
@@ -467,24 +520,38 @@ class Opd2515Battery : public IOPMPowerSource {
             const uint32_t prop = le32(msg + 12);
             const int32_t val   = static_cast<int32_t>(le32(msg + 16));
             const int32_t res   = static_cast<int32_t>(le32(msg + 20));
-            lastSoccpProp = prop;
-            lastSoccpVal  = val;
-            lastSoccpRes  = res;
             if (prop == 67u && res == 0 && val > -2000 && val < 8000) {
                 __atomic_store_n(&oemTempCentiC, val, __ATOMIC_RELEASE);
                 __atomic_store_n(&oemTempValid, 1u, __ATOMIC_RELEASE);
             }
-            if (res != 0 || (prop != 7u && prop != 8u && prop != 67u)) {
+            opd2515_usb_on_battmgr_soccp(op, prop, val, res);
+            const uint32_t wantProp = __atomic_load_n(&oemGetPendingProp, __ATOMIC_ACQUIRE);
+            if (prop == wantProp || wantProp == 0xffffffffu) {
+                __atomic_store_n(&lastSoccpProp, prop, __ATOMIC_RELEASE);
+                __atomic_store_n(&lastSoccpVal, val, __ATOMIC_RELEASE);
+                __atomic_store_n(&lastSoccpRes, res, __ATOMIC_RELEASE);
+                if (prop == wantProp) {
+                    __atomic_store_n(&oemGetPendingProp, 0xffffffffu, __ATOMIC_RELEASE);
+                }
+                __atomic_add_fetch(&oemGetSeq, 1u, __ATOMIC_ACQ_REL);
+            }
+            if (res != 0 || (prop != 7u && prop != 8u && prop != 16u && prop != 67u)) {
                 sm8845_usbcon_printf("[bat] RO reply op=0x301 prop=%u res=%d val=%d (0x%x) len=%u\r\n",
                                      prop, res, val, static_cast<uint32_t>(val), len);
             }
             return;
         }
         if (op == kOpSoccpSet && len >= 16) {
-            const int32_t res = (len >= 24) ? static_cast<int32_t>(le32(msg + 20))
-                                            : static_cast<int32_t>(le32(msg + 12));
-            sm8845_usbcon_printf("[bat] SET reply op=0x300 res=%d len=%u active=%u\r\n",
-                                 res, len, __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE));
+            const uint32_t prop = (len >= 24) ? le32(msg + 12) : 0u;
+            const int32_t  val  = (len >= 24) ? static_cast<int32_t>(le32(msg + 16)) : 0;
+            const int32_t  res  = (len >= 24) ? static_cast<int32_t>(le32(msg + 20))
+                                              : static_cast<int32_t>(le32(msg + 12));
+            opd2515_usb_on_battmgr_soccp(op, prop, val, res);
+            __atomic_store_n(&lastSoccpSetRes, res, __ATOMIC_RELEASE);
+            __atomic_store_n(&lastSoccpSetLen, len, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&oemSetSeq, 1u, __ATOMIC_ACQ_REL);
+            sm8845_usbcon_printf("[bat] SET reply op=0x300 prop=%u res=%d len=%u active=%u\r\n",
+                                 prop, res, len, __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE));
             return;
         }
         if (len < 24) return;
@@ -552,12 +619,14 @@ class Opd2515Battery : public IOPMPowerSource {
             if (pct > 100) pct = 100;
         }
         const bool present  = !has(1) || vals[1] != 0;
-        const bool ext      = has(10) && vals[10] != 0;
-        const bool charging = has(0) && vals[0] == 1;
+        const bool ownBus   = opd2515_usb_is_own_bus() != 0;
+        const bool ext      = !ownBus && has(10) && vals[10] != 0;
         const bool full     = has(0) && vals[0] == 4;
         const int mv        = has(3) ? (vals[3] / 1000) : 0;
         const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging
         const int temp      = has(5) ? vals[5] : 0;           // 0.01 C (e.g. 3300 = 33.00 C)
+        const bool fc       = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
+        const bool charging = !ownBus && ((has(0) && vals[0] == 1) || (ext && !full && fc && ma > 50));
 
         setBatteryInstalled(present);
         setExternalConnected(ext);
@@ -598,10 +667,12 @@ class Opd2515Battery : public IOPMPowerSource {
             }
             if (ext) {
                 const bool fc = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
-                const int umv = fc ? static_cast<int>(__atomic_load_n(&fcVbusMv, __ATOMIC_ACQUIRE))
-                                   : (has(11) ? (vals[11] / 1000) : 5000);
-                const int uma = fc ? static_cast<int>(__atomic_load_n(&fcIbusMa, __ATOMIC_ACQUIRE))
-                                   : (has(12) ? (vals[12] / 1000) : 500);
+                const uint32_t fcV = __atomic_load_n(&fcVbusMv, __ATOMIC_ACQUIRE);
+                const uint32_t fcI = __atomic_load_n(&fcIbusMa, __ATOMIC_ACQUIRE);
+                const int umv = (fc && fcV > 0u) ? static_cast<int>(fcV)
+                                                 : (has(11) ? (vals[11] / 1000) : 5000);
+                const int uma = (fc && fcI > 0u) ? static_cast<int>(fcI)
+                                                 : (has(12) ? (vals[12] / 1000) : 500);
                 if (fc) {
                     if (OSNumber *fn = OSNumber::withNumber(0xe000400au, 32)) {
                         adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, fn);
@@ -634,6 +705,9 @@ class Opd2515Battery : public IOPMPowerSource {
         }
         updateStatus();
         evalChargeLimitLocked(has(2), ext, static_cast<uint32_t>(pct));
+        if (!ext) {
+            __atomic_store_n(&pdoValid, 0u, __ATOMIC_RELEASE);
+        }
         if (wasUp && chan) {
             // Also refresh stock OPPO OEM battery temp (op=0x301 prop=67 = 0x43, oplus_sm8350_get_batt_temp)
             uint8_t pkt[24] = {};
@@ -643,6 +717,15 @@ class Opd2515Battery : public IOPMPowerSource {
     }
 
 public:
+    bool isChannelUp() const {
+        return __atomic_load_n(&chanUp, __ATOMIC_ACQUIRE) != 0u;
+    }
+
+    int sendRaw(const void *data, uint32_t len) {
+        if (!chan || !isChannelUp() || !data || len < 12u || len > kMaxMsg) return -19;
+        return opd2515_glink_send(chan, data, len);
+    }
+
     bool startBattery() {
         bzero(vals, sizeof(vals));
         uint32_t bootLim = 0u;
@@ -814,6 +897,7 @@ public:
 
     int requestSoccpGetRo(uint32_t prop) {
         if (!wasUp) return -19;
+        __atomic_store_n(&oemGetPendingProp, prop, __ATOMIC_RELEASE);
         __atomic_store_n(&oemGetProp, prop, __ATOMIC_RELEASE);
         __atomic_store_n(&oemGetReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -847,16 +931,34 @@ public:
 
     int requestPdoRo() {
         if (!wasUp) return -19;
+        __atomic_store_n(&pdoValid, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&pdoReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
         return 0;
     }
 
     int getSoccpLast(uint32_t prop, int32_t *outVal, int32_t *outRes) const {
-        if (lastSoccpProp != prop) return -1;
-        if (outVal) *outVal = lastSoccpVal;
-        if (outRes) *outRes = lastSoccpRes;
+        if (__atomic_load_n(&lastSoccpProp, __ATOMIC_ACQUIRE) != prop) return -1;
+        if (outVal) *outVal = __atomic_load_n(&lastSoccpVal, __ATOMIC_ACQUIRE);
+        if (outRes) *outRes = __atomic_load_n(&lastSoccpRes, __ATOMIC_ACQUIRE);
         return 0;
+    }
+
+    void getSoccpSeqs(uint32_t *outGetSeq, uint32_t *outSetSeq,
+                      int32_t *outSetRes, uint32_t *outSetLen,
+                      uint32_t *outPdoSeq) const {
+        if (outGetSeq) *outGetSeq = __atomic_load_n(&oemGetSeq, __ATOMIC_ACQUIRE);
+        if (outSetSeq) *outSetSeq = __atomic_load_n(&oemSetSeq, __ATOMIC_ACQUIRE);
+        if (outSetRes) *outSetRes = __atomic_load_n(&lastSoccpSetRes, __ATOMIC_ACQUIRE);
+        if (outSetLen) *outSetLen = __atomic_load_n(&lastSoccpSetLen, __ATOMIC_ACQUIRE);
+        if (outPdoSeq) *outPdoSeq = __atomic_load_n(&pdoSeq, __ATOMIC_ACQUIRE);
+    }
+
+    void getRawStatus(int32_t *outBatStatus, int32_t *outRawUsbType,
+                      uint32_t *outValidMask) const {
+        if (outBatStatus) *outBatStatus = vals[0];
+        if (outRawUsbType) *outRawUsbType = vals[13];
+        if (outValidMask) *outValidMask = validMask;
     }
 
     int getPdoCache(uint32_t outPdos[7], uint32_t *outCount, uint32_t *outVmax, uint32_t *outImax) const {
@@ -1025,6 +1127,31 @@ extern "C" int opd2515_battery_get_soccp_last(uint32_t prop, int32_t *outVal, in
     return gBattery ? gBattery->getSoccpLast(prop, outVal, outRes) : -19;
 }
 
+extern "C" void opd2515_battery_get_soccp_seqs(uint32_t *outGetSeq, uint32_t *outSetSeq,
+                                               int32_t *outSetRes, uint32_t *outSetLen,
+                                               uint32_t *outPdoSeq) {
+    if (!gBattery) {
+        if (outGetSeq) *outGetSeq = 0u;
+        if (outSetSeq) *outSetSeq = 0u;
+        if (outSetRes) *outSetRes = -19;
+        if (outSetLen) *outSetLen = 0u;
+        if (outPdoSeq) *outPdoSeq = 0u;
+        return;
+    }
+    gBattery->getSoccpSeqs(outGetSeq, outSetSeq, outSetRes, outSetLen, outPdoSeq);
+}
+
+extern "C" void opd2515_battery_get_raw_status(int32_t *outBatStatus, int32_t *outRawUsbType,
+                                               uint32_t *outValidMask) {
+    if (!gBattery) {
+        if (outBatStatus) *outBatStatus = -1;
+        if (outRawUsbType) *outRawUsbType = -1;
+        if (outValidMask) *outValidMask = 0u;
+        return;
+    }
+    gBattery->getRawStatus(outBatStatus, outRawUsbType, outValidMask);
+}
+
 extern "C" int opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
                                              uint32_t *outVmax, uint32_t *outImax) {
     return gBattery ? gBattery->getPdoCache(outPdos, outCount, outVmax, outImax) : -19;
@@ -1050,4 +1177,32 @@ extern "C" void opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct
         return;
     }
     gBattery->getChargeLimitState(outOn, outPct, outPaused);
+}
+
+extern "C" int opd2515_pmic_glink_register_owner(uint32_t owner, OpdPmicGlinkStateCb onState,
+                                                 OpdPmicGlinkRxCb onRx, void *ctx) {
+    if (owner == 0u || owner == kBattmgrOwner) return -22;
+    int slot = -1;
+    glinkOwnerLock();
+    for (uint32_t i = 0; i < kMaxGlinkOwners; ++i) {
+        if (gGlinkOwners[i].owner == owner) { slot = static_cast<int>(i); break; }
+        if (slot < 0 && gGlinkOwners[i].owner == 0u) slot = static_cast<int>(i);
+    }
+    if (slot >= 0) {
+        gGlinkOwners[slot].owner   = owner;
+        gGlinkOwners[slot].onState = onState;
+        gGlinkOwners[slot].onRx    = onRx;
+        gGlinkOwners[slot].ctx     = ctx;
+    }
+    glinkOwnerUnlock();
+    if (slot < 0) return -28;
+    return (gBattery && gBattery->isChannelUp()) ? 1 : 0;
+}
+
+extern "C" int opd2515_pmic_glink_send(const void *data, uint32_t len) {
+    return gBattery ? gBattery->sendRaw(data, len) : -19;
+}
+
+extern "C" int opd2515_pmic_glink_is_up(void) {
+    return (gBattery && gBattery->isChannelUp()) ? 1 : 0;
 }

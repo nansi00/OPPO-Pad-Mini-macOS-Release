@@ -43,6 +43,8 @@ extern "C" {
 #include "Opd2515Rproc.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515Sensors.h"
+#include "Opd2515Usb.h"
+#include "Opd2515Lpm.h"
 #include "Opd2515WifiDiagProto.h"
 
 int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
@@ -1509,13 +1511,13 @@ void runWpssBringup() {
         releaseFwImg(gWpssImg);
         return;
     }
-    // Snapshot any stale SMEM slave-kernel bits (e.g. 0x107 left from a prior crash) BEFORE PAS_AUTH_AND_RESET
-    // so the boot wait loop only reacts to fresh SMP2P transitions from the newly started WPSS!
+    // Snapshot any stale SMEM slave-kernel bits (e.g. 0x107 from crash or 0x10e from warm restart) BEFORE
+    // PAS_AUTH_AND_RESET so the boot wait loop only reacts to fresh SMP2P transitions from the newly started WPSS!
     serviceEdgeSmp2p(e);
     const uint32_t preResetSlave = e.slaveBits;
     e.slaveBits = 0;
     e.handedOver = false;
-    bool sawResetClear = (preResetSlave & kSmp2pFatal) == 0;
+    bool sawResetClear = (preResetSlave & (kSmp2pReady | kSmp2pFatal)) == 0;
 
     const uint64_t t0 = mach_absolute_time();
     ScmResult r = callScm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasWpss, 0, 0);
@@ -1530,7 +1532,7 @@ void runWpssBringup() {
     const bool ready = waitUntil(8000, [&] {
         serviceEdgeSmp2p(e);
         if (!sawResetClear) {
-            if ((e.slaveBits & kSmp2pFatal) == 0) {
+            if ((e.slaveBits & (kSmp2pReady | kSmp2pFatal)) == 0) {
                 sawResetClear = true;
             } else {
                 return false;
@@ -3872,6 +3874,8 @@ extern "C" void opd2515_rproc_init(void) {
     opd2515_video_init();
     opd2515_sensors_init();
     opd2515_hwmon_init();
+    opd2515_usb_init();
+    opd2515_lpm_init();
     thread_t th = nullptr;
     if (kernel_thread_start(rprocThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
