@@ -129,12 +129,34 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "native_rosv_volgroup_excluded_proc",
                 "native_owner_macos_materialize_library_apple",
             ],
+            "0033-opd2515-arm64-amp-edge-scheduler.patch": [
+                "#define __ARM_AMP__",
+                "opd2515_amp_mode",
+                "opd2515_amp_ready",
+                "opd2515_cluster_qos_mask",
+                "opd2515_sched_get_amp_status",
+            ],
+            "0034-opd2515-ufs-ddr-qos-guard.patch": [
+                "sm8845_ufs_get_io_ops",
+                "sm8845_ufs_get_inflight",
+                "sm8845_ufs_set_io_boost_hook",
+                "g_ufs_read_active",
+            ],
+            "0035-opd2515-builtin-boot-args.patch": [
+                "extern char PE_builtin_boot_args[];",
+                "PE_parse_boot_argn_internal(PE_builtin_boot_args",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
             text = (XNU_DIR / name).read_text(encoding="utf-8")
             for needle in needles:
                 self.assertIn(needle, text, f"Expected invariant {needle!r} missing in {name}")
+        # SM8845 Aff1=0..5/Aff2=0..1 MUST NOT define HAS_CLUSTER (breaks phys_cluster_id assert).
+        amp_patch = (XNU_DIR / "0033-opd2515-arm64-amp-edge-scheduler.patch").read_text(encoding="utf-8")
+        self.assertNotIn("#define HAS_CLUSTER", amp_patch, "0033 must never define HAS_CLUSTER on SM8845")
+        board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
+        self.assertIn('"armcpu-edge=1"', board_toml, "board.toml must pass armcpu-edge=1 for sched_edge_cpu_init_completed")
 
     def test_upstream_p0_patches_do_not_overlap_each_other(self) -> None:
         touched: dict[str, list[str]] = {}
@@ -213,6 +235,51 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, f"XnuPrelink unit tests failed:\n{res.stdout}\n{res.stderr}")
+
+    def test_apple_id_vmm_hide_and_identity_contracts(self) -> None:
+        # 1. PE_builtin_boot_args in KeyStoreProbe.cpp: strong symbol, required Apple ID daemons,
+        #    and vmm-hide value strictly within XNU's 255-byte buffer cap.
+        ks = (BOARD_DIR / "package" / "KeyStoreProbe.cpp").read_text(encoding="utf-8")
+        m = re.search(
+            r'char\s+PE_builtin_boot_args\s*\[\s*\]\s*=\s*((?:"[^"]*"\s*)+);',
+            ks,
+        )
+        self.assertIsNotNone(m, "KeyStoreProbe.cpp missing strong PE_builtin_boot_args[] definition")
+        self.assertNotIn("__attribute__((weak))", ks, "Kernel drivers must not define weak symbols")
+        builtin_val = "".join(re.findall(r'"([^"]*)"', m.group(1)))
+        vm = re.search(r'(?:^|\s)vmm-hide=(\S+)', builtin_val)
+        self.assertIsNotNone(vm, f"PE_builtin_boot_args missing vmm-hide=...: {builtin_val!r}")
+        vmm_hide = vm.group(1)
+        self.assertLessEqual(
+            len(vmm_hide), 255,
+            f"vmm-hide value exceeds XNU 255-byte truncation cap ({len(vmm_hide)} bytes)",
+        )
+        procs = set(vmm_hide.split(","))
+        for req in ("adid", "fairplayd", "fairplaydeviceidentityd", "akd", "apsd", "bluetoothd"):
+            self.assertIn(req, procs, f"vmm-hide missing required daemon {req!r}")
+
+        # 2. board.toml kernel_args stays well under DarwinBoot's 1023-byte CommandLine limit
+        #    and carries the appstoreagent cross-container fixup.
+        board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
+        self.assertIn("appstoreagent,6d3388,412a009021801f91,c12a009021803391", board_toml)
+        ka_m = re.search(r'kernel_args\s*=\s*\[(.*?)\]', board_toml, re.S)
+        self.assertIsNotNone(ka_m, "board.toml missing kernel_args array")
+        args_list = re.findall(r'"([^"]+)"', ka_m.group(1))
+        cmdline = " ".join(args_list)
+        self.assertLess(
+            len(cmdline), 1000,
+            f"board.toml kernel_args too close to 1023-byte DarwinBoot cap ({len(cmdline)} bytes)",
+        )
+
+        # 3. Opd2515Ethernet prefers /chosen/mac-address-wifi0 and publishes IOPrimaryInterface on en0.
+        eth = (BOARD_DIR / "package" / "Opd2515Ethernet.cpp").read_text(encoding="utf-8")
+        self.assertIn('"mac-address-wifi0"', eth)
+        self.assertIn('"IOPrimaryInterface"', eth)
+
+        # 4. Opd2515BtService derives per-device Bluetooth MAC from /chosen/unique-chip-id.
+        bt_svc = (BOARD_DIR / "package" / "Opd2515BtService.cpp").read_text(encoding="utf-8")
+        self.assertIn("opd2515_bt_default_mac", bt_svc)
+        self.assertIn('"unique-chip-id"', bt_svc)
 
 
 if __name__ == "__main__":

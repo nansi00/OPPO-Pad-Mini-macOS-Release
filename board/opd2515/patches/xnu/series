@@ -27,4 +27,7 @@
 0030-opd2515-rosv-shared-space-and-iokit-volgroup.patch
 0031-opd2515-usbcon-klog-snapshot-and-ring.patch
 0032-opd2515-usbcon-host-suspend-and-pm.patch
-0033-opd2515-oneshot-android-0x3e.patch
+0033-opd2515-arm64-amp-edge-scheduler.patch
+0034-opd2515-ufs-ddr-qos-guard.patch
+0035-opd2515-builtin-boot-args.patch
+0036-opd2515-oneshot-android-0x3e.patch

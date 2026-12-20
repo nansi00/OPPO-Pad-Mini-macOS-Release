@@ -425,7 +425,7 @@ inline uint8_t shellGearPressure(int32_t gear) {
     return 0u;                 // Nominal
 }
 
-// Generic hysteresis pressure step (0..3) for die temperature (75/88/98 C, 5 C hyst)
+// Generic hysteresis pressure step (0..3) for die temperature (legacy 75/88/98 C, 5 C hyst)
 inline uint8_t diePressureStep(int32_t dieDeciC, uint8_t curLevel) {
     static constexpr int32_t kTrip[3] = { 750, 880, 980 };
     static constexpr int32_t kHyst[3] = {  50,  50,  50 };
@@ -433,6 +433,82 @@ inline uint8_t diePressureStep(int32_t dieDeciC, uint8_t curLevel) {
     uint8_t crossed = 0u;
     for (uint8_t t = 0u; t < 3u; ++t) {
         const int32_t thr = (curLevel > t) ? (kTrip[t] - kHyst[t]) : kTrip[t];
+        if (dieDeciC < thr) break;
+        crossed = static_cast<uint8_t>(t + 1u);
+    }
+    return crossed;
+}
+
+// ============================================================================
+// 5b. Wave 1 (docs/34 T1.1) Two-Stage Thermal Profiles (Balanced / Perf / Legacy)
+//     Decouples Stage 1 silicon Die protection (up to stock 96-105 C smooth 1-OPP
+//     control, eliminating the 75 C / 795 MHz 30-cycle GPU sawtooth) from Stage 2
+//     chassis shell thermal equilibrium (Balanced ~7.5-8.5 W vs Perf ~10 W).
+// ============================================================================
+enum ThermalProfile : uint8_t {
+    kThermalProfileBalanced = 0u,
+    kThermalProfilePerf     = 1u,
+    kThermalProfileLegacy   = 2u,
+};
+
+struct ThermalPolicyParams {
+    int32_t  dieSoftDeciC;        // CPU predictive ceiling start (deci-C)
+    int32_t  dieCoolDeciC;        // CPU hard-cap recovery threshold (deci-C)
+    int32_t  dieHotDeciC;         // CPU active step-down threshold (deci-C)
+    int32_t  dieTripDeciC[3];     // Die pressure levels 1..3 (deci-C, 5 C hyst)
+    int32_t  boostMaxTempDeciC;   // Prime 3.80 GHz boost max die temp (deci-C)
+    uint32_t mcHotCapKhz[2];      // Default all-core hot cap (0 = disabled)
+    int32_t  shellOffsetDeciC;    // Offset added to shell temp before gear lookup (-20 = +2.0 C headroom)
+    bool     gpuDecoupleDie;      // true: GPU ignores diePressure (uses smooth thermalCapOpp + shellPressure only)
+    int32_t  gpuPassiveDeciC;     // GPU 1-OPP step-down threshold (deci-C)
+    int32_t  gpuCoolDeciC;        // GPU +1-OPP/s recovery threshold (deci-C)
+    uint32_t gpuShellCapMhz[4];   // GPU MHz ceiling for pressure 0..3 (0 = uncapped)
+};
+
+inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
+    // Calibrated from real OPD2515 Wave 1 runs:
+    // - GPU smooth 1-OPP thermalCapOpp settles with 0 sawtooth: Balanced 86/81 C (~7.89 W,
+    //   975 MHz flat, 1951.7 GFLOPS) vs Perf 98/93 C (~9.06 W, 1053 MHz avg, 2104.7 GFLOPS).
+    // - CPU two-stage soft/hot caps sit at 80/86/92 C (mcap 2800/2500 MHz) in Balanced and
+    //   84/89/95 C (mcap disabled) in Perf, while keeping 105/112/114 C safety floors intact.
+    static constexpr ThermalPolicyParams kBalanced = {
+        800, 860, 920,
+        { 880, 960, 1060 },
+        860,
+        { 2800000u, 2500000u },
+        0,
+        true, 860, 810,
+        { 0u, 826u, 646u, 403u },
+    };
+    static constexpr ThermalPolicyParams kPerf = {
+        840, 890, 950,
+        { 940, 1020, 1080 },
+        920,
+        { 0u, 0u },
+        -20,
+        true, 980, 930,
+        { 0u, 891u, 732u, 403u },
+    };
+    static constexpr ThermalPolicyParams kLegacy = {
+        kThermalSoftDeciC, kThermalCoolDeciC, kThermalHotDeciC,
+        { 750, 880, 980 },
+        750,
+        { 2500000u, 2400000u },
+        0,
+        false, 1050, 1000,
+        { 0u, 795u, 646u, 403u },
+    };
+    if (profile == kThermalProfilePerf)   return kPerf;
+    if (profile == kThermalProfileLegacy) return kLegacy;
+    return kBalanced;
+}
+
+inline uint8_t diePressureStepProfile(int32_t dieDeciC, uint8_t curLevel, const ThermalPolicyParams &pol) {
+    static constexpr int32_t kHyst = 50;
+    if (dieDeciC <= kTsensInvalidDeciC) return curLevel;
+    uint8_t crossed = 0u;
+    for (uint8_t t = 0u; t < 3u; ++t) {
+        const int32_t thr = (curLevel > t) ? (pol.dieTripDeciC[t] - kHyst) : pol.dieTripDeciC[t];
         if (dieDeciC < thr) break;
         crossed = static_cast<uint8_t>(t + 1u);
     }
@@ -517,23 +593,26 @@ struct ThermalDomainCap {
     }
 
     // Called every 20 ms tick; isBase100ms is true every 5th tick (100 ms)
-    void step20ms(int32_t tempDeciC, bool isBase100ms, uint64_t nowMs) {
+    void step20ms(int32_t tempDeciC, bool isBase100ms, uint64_t nowMs,
+                  int32_t softDeciC = kThermalSoftDeciC,
+                  int32_t coolDeciC = kThermalCoolDeciC,
+                  int32_t hotDeciC  = kThermalHotDeciC) {
         if (tempDeciC <= kTsensInvalidDeciC) return;
 
-        // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C + 90/85 C hysteresis)
+        // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C + profile hot/cool hysteresis)
         if (tempDeciC >= kThermalFloorTripDeciC) {
             capIdx = 0u;
         } else if (tempDeciC >= kThermalAlertDeciC) {
             capIdx = (capIdx > 2u) ? (capIdx - 2u) : 0u;
         } else if (isBase100ms) {
-            if (tempDeciC > kThermalHotDeciC) {
+            if (tempDeciC > hotDeciC) {
                 capIdx = (capIdx > 2u) ? (capIdx - 2u) : 0u;
-            } else if (tempDeciC < kThermalCoolDeciC && capIdx < topSustainedIdx &&
+            } else if (tempDeciC < coolDeciC && capIdx < topSustainedIdx &&
                        (nowMs >= lastCapRiseMs + 1000ULL)) {
                 capIdx++;
                 lastCapRiseMs = nowMs;
             }
-        } else if (tempDeciC > kThermalHotDeciC && prevTempDeciC > kTsensInvalidDeciC &&
+        } else if (tempDeciC > hotDeciC && prevTempDeciC > kTsensInvalidDeciC &&
                    tempDeciC > prevTempDeciC) {
             uint32_t rise = static_cast<uint32_t>(tempDeciC - prevTempDeciC);
             uint32_t step = 1u + (rise / 20u > 3u ? 3u : rise / 20u);
@@ -546,7 +625,7 @@ struct ThermalDomainCap {
         }
         prevTempDeciC = tempDeciC;
 
-        // 2. 100 ms predictive slope ceiling (75.0 C -> 90.0 C linearly to ceilFloorIdx)
+        // 2. 100 ms predictive slope ceiling (softDeciC -> hotDeciC linearly to ceilFloorIdx)
         const int32_t t100 = (histCount >= kThermalCeilTicks) ? hist[histAt] : tempDeciC;
         hist[histAt] = tempDeciC;
         histAt = static_cast<uint8_t>((histAt + 1u) % kThermalCeilTicks);
@@ -555,13 +634,13 @@ struct ThermalDomainCap {
         const int32_t slope = (t100 > kTsensInvalidDeciC && tempDeciC > t100) ? (tempDeciC - t100) : 0;
         const int32_t pred  = tempDeciC + slope;
         uint32_t want = topSustainedIdx;
-        if (pred <= kThermalSoftDeciC) {
+        if (pred <= softDeciC) {
             want = topSustainedIdx;
-        } else if (pred >= kThermalHotDeciC) {
+        } else if (pred >= hotDeciC || hotDeciC <= softDeciC) {
             want = ceilFloorIdx;
         } else {
-            const uint32_t span = static_cast<uint32_t>(kThermalHotDeciC - kThermalSoftDeciC);
-            const uint32_t over = static_cast<uint32_t>(pred - kThermalSoftDeciC);
+            const uint32_t span = static_cast<uint32_t>(hotDeciC - softDeciC);
+            const uint32_t over = static_cast<uint32_t>(pred - softDeciC);
             const uint32_t drop = (over * (topSustainedIdx - ceilFloorIdx) + span - 1u) / span;
             want = (drop < topSustainedIdx - ceilFloorIdx) ? (topSustainedIdx - drop) : ceilFloorIdx;
         }
@@ -741,10 +820,21 @@ inline uint32_t gpuOppForMhz(const uint32_t *oppMhz, uint32_t maxOpp, uint64_t t
     return l;
 }
 
+inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t curGen) {
+    if (curGen == lastGen) return false;
+    lastGen = curGen;
+    st.thermalCapOpp = st.maxOpp;
+    st.lastThermRiseMs = 0ULL;
+    return true;
+}
+
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
                             bool uiActive, int32_t gpuTempDeciC, bool checkThermal100ms,
-                            uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u) {
+                            uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u,
+                            int32_t gpuPassiveDeciC = 1050, int32_t gpuCoolDeciC = 1000,
+                            const uint32_t *pressureCapMhz = nullptr,
+                            uint32_t externalCapOpp = 0u) {
     if (spanNs == 0u || st.maxOpp < 1u) return st.curOpp;
     if (busyNs > spanNs) busyNs = spanNs;
     const uint64_t spanMs = (spanNs + 500000ULL) / 1000000ULL;
@@ -793,28 +883,34 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
         want = st.uiFloorOpp;
     }
 
-    // GPU thermal cap (every ~100 ms): 105 C passive, 115 C floor, <100 C +1/s
+    // GPU thermal cap (every ~100 ms): smooth 1-OPP step-down at gpuPassiveDeciC, 115 C floor, <gpuCoolDeciC +1/s
     if (checkThermal100ms && gpuTempDeciC > kTsensInvalidDeciC) {
         if (gpuTempDeciC >= 1150) {
             st.thermalCapOpp = 1u;
-        } else if (gpuTempDeciC >= 1050) {
+        } else if (gpuTempDeciC >= gpuPassiveDeciC) {
             if (st.thermalCapOpp > 1u) st.thermalCapOpp--;
-        } else if (gpuTempDeciC < 1000 && st.thermalCapOpp < st.maxOpp &&
+        } else if (gpuTempDeciC < gpuCoolDeciC && st.thermalCapOpp < st.maxOpp &&
                    nowMs >= st.lastThermRiseMs + 1000ULL) {
             st.thermalCapOpp++;
             st.lastThermRiseMs = nowMs;
         }
     }
     if (want > st.thermalCapOpp) want = st.thermalCapOpp;
+    if (externalCapOpp >= 1u && externalCapOpp < want) want = externalCapOpp;
 
-    // Global thermal pressure cap (matches OPD2515 8.8" chassis): p1<=795, p2<=646, p3<=403 MHz
+    // Chassis / profile pressure cap (legacy default: p1<=795, p2<=646, p3<=403 MHz)
     if (pressure >= 1u) {
-        const uint32_t capMhz = (pressure >= 3u) ? 403u : (pressure == 2u) ? 646u : 795u;
-        uint32_t pcap = 1u;
-        for (uint32_t k = 1u; k <= st.maxOpp; ++k) {
-            if (oppMhz[k] <= capMhz) pcap = k;
+        const uint8_t pidx = (pressure >= 3u) ? 3u : pressure;
+        const uint32_t capMhz = pressureCapMhz
+            ? pressureCapMhz[pidx]
+            : ((pidx >= 3u) ? 403u : (pidx == 2u) ? 646u : 795u);
+        if (capMhz > 0u) {
+            uint32_t pcap = 1u;
+            for (uint32_t k = 1u; k <= st.maxOpp; ++k) {
+                if (oppMhz[k] <= capMhz) pcap = k;
+            }
+            if (want > pcap) want = pcap;
         }
-        if (want > pcap) want = pcap;
     }
 
     if (want != st.curOpp) {
@@ -842,6 +938,13 @@ inline uint32_t rpmhBcmVoteWord(uint32_t kbps, uint32_t unit, uint32_t width,
     const uint32_t v = (scaled < 1ULL) ? 1u : (scaled > 0x3fffULL ? 0x3fffu : static_cast<uint32_t>(scaled));
     const uint32_t ab = abEqualIb ? v : 0u;
     return (1u << 30) | (1u << 29) | ((ab & 0x3fffu) << 14) | (v & 0x3fffu);
+}
+
+// Compute one-hot bitmask BCM_TCS_CMD (e.g. ACV@0x50068, unit=1, width=0, vcd=0x0d):
+// matches Linux qcom bcm_aggregate_mask (enable_mask in vote_y; release = commit|!valid).
+inline uint32_t rpmhBcmMaskVoteWord(uint32_t mask, bool enable) {
+    if (!enable || (mask & 0x3fffu) == 0u) return (1u << 30); // commit=1, valid=0 -> release
+    return (1u << 30) | (1u << 29) | (mask & 0x3fffu);
 }
 
 struct SysTraceSample {
@@ -963,14 +1066,16 @@ inline uint32_t adrenoGmuBusAbQuantize(uint32_t abMbps,
 }
 
 // Build HFI_H2F_MSG_GX_BW_PERF_VOTE word[3].
-// When abqEnable=true: active uses stock kgsl_bus_update (0x901f8) ab_mbps = ibKbps / 4000;
-// minBw / bwIdx==0 votes explicit zero AB (0x00000100).
+// When abqEnable=true: active uses max(measuredAbMbps, ibKbps / 4000) matching stock
+// kgsl_bus_update (0x901b0) + governor_gpubw_mon; minBw / bwIdx==0 votes explicit zero AB (0x00000100).
 inline uint32_t adrenoGmuBwVoteWord(uint32_t bwIdx, uint32_t ibKbps, bool minBw, bool abqEnable,
-                                    uint32_t maxDdrIbKbps = kAdrenoGen8MaxDdrIbKbps) {
+                                    uint32_t maxDdrIbKbps = kAdrenoGen8MaxDdrIbKbps,
+                                    uint32_t measuredAbMbps = 0u) {
     const uint32_t idx = minBw ? 0u : (bwIdx & 0xffu);
     if (!abqEnable) return idx;
     if (idx == 0u) return 0x00000100u; // explicit q=0, AB_VALID=1
-    const uint32_t abMbps = ibKbps / 4000u;
+    const uint32_t baseAb = ibKbps / 4000u;
+    const uint32_t abMbps = (measuredAbMbps > baseAb) ? measuredAbMbps : baseAb;
     return idx | adrenoGmuBusAbQuantize(abMbps, maxDdrIbKbps);
 }
 
@@ -1034,6 +1139,689 @@ inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
     }
     if (want >= 0 && want != st.state) {
         return (want == 1) ? cfg.highKbps : cfg.lowKbps;
+    }
+    return 0u;
+}
+
+// ============================================================================
+// 12. Wave 1 (docs/34 T1.2) + Wave 4 (T4.2) CPU-Only Decoupled DDR/LLCC Auto-Scaling (12 ms tick)
+//     Addresses docs/33 T-4.2 (+462.9 mW heavy-Metal regression when APPS coupled
+//     DDR voting to uiActive / gpuBusyPct):
+//     - Never upshifts on GPU busy or UI/touch activity (`uiActive`); in fact `uiActive`
+//       explicitly blocks single-core upshifts so 120 Hz Metal / UI frames stay on GMU DDR.
+//     - When GPU is active (`gpuBusyPct >= gpuDeferPct`), APPS defers DDR control to GMU
+//       unless total CPU demand is genuinely multi-core saturated (`sumBusyPm >= 3200` x 5t).
+//     - When GPU is quiet (`gpuBusyPct < gpuDeferPct`), splits into two tracks:
+//       * Multi-core fast track: `sumBusyPm >= 1800` for 5 ticks (60 ms)
+//       * Single-core debounced track: `!uiActive && max(perf, prime) >= 900` for 10 ticks (120 ms)
+//       Upshifts MC0/SH0 to 16.5 GB/s AB=IB (E3-verified +37.4%..+44.0% CPU STREAM bandwidth).
+//     - Starts lazily (`state=-1` emits NO unsolicited vote at idle -> identical to ddr=0);
+//       after a high burst, leaky-bucket downshifts cleanly to safe lit floor 4.8 GB/s.
+// ============================================================================
+struct DdrCpuAutoConfig {
+    uint16_t upBusyPermille          = 900u;  // Wave 4 T4.2: raised from 850 to filter idle jitter
+    uint16_t upMultiCpuOnlyPermille  = 1800u; // >=2 cores heavy when !gpuActive (fast 5-tick = 60 ms)
+    uint16_t upSumBusyPermille       = 3200u; // true CPU+GPU dual-burn threshold when gpuActive
+    uint8_t  gpuDeferPct             = 25u;
+    uint8_t  upStreakTicks           = 5u;    // 60 ms for multi-core / dual-burn
+    uint8_t  upSingleCoreStreakTicks = 10u;   // 120 ms sustained single-core (filters 60-108ms idle daemons)
+    uint8_t  downStreakTicks         = 40u;   // 480 ms cooldown
+    uint32_t lowKbps                 = 4800000u;
+    uint32_t highKbps                = 16500000u;
+    uint32_t acvPerfMask             = 4u;    // ACV@0x50068 BIT(2) (0x60000004, signed-off in Opd2515GpuProbe.cpp)
+};
+
+inline void ddrAutoSyncState(const DdrCpuAutoConfig &cfg,
+                             DdrAutoState &st,
+                             uint32_t curKbps) {
+    if (curKbps >= cfg.highKbps) {
+        if (st.state != 1) {
+            st.state = 1;
+            st.upStreak = 0u;
+            st.downStreak = 0u;
+        }
+    } else if (curKbps > 0u && st.state != 0) {
+        st.state = 0;
+        st.upStreak = 0u;
+        st.downStreak = 0u;
+    }
+}
+
+inline uint32_t ddrAcvDesiredMask(int8_t ddrState, uint32_t acvAutoMask) {
+    return (ddrState == 1) ? (acvAutoMask & 0xfu) : 0u;
+}
+
+inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
+                                   DdrAutoState &st,
+                                   uint32_t busiestPerf,
+                                   uint32_t busiestPrime,
+                                   uint32_t sumBusyPm,
+                                   uint32_t gpuBusyPct,
+                                   bool uiActive = false,
+                                   bool ufsActive = false) {
+    const uint32_t maxBusy   = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
+    const bool gpuActive     = (gpuBusyPct >= cfg.gpuDeferPct);
+    const bool multiHeavy    = gpuActive
+        ? (sumBusyPm >= cfg.upSumBusyPermille)
+        : (sumBusyPm >= cfg.upMultiCpuOnlyPermille);
+    const bool singleHeavy   = (!gpuActive && !uiActive && maxBusy >= cfg.upBusyPermille);
+    const bool heavyCpu      = multiHeavy || singleHeavy;
+    const uint8_t needStreak = multiHeavy ? cfg.upStreakTicks : cfg.upSingleCoreStreakTicks;
+    const uint8_t streakCap  = (cfg.upSingleCoreStreakTicks > cfg.upStreakTicks)
+        ? cfg.upSingleCoreStreakTicks
+        : cfg.upStreakTicks;
+
+    // Wave 4B (P0 Data Integrity): UFS 4.0 Gear 5 DMA reads require LPDDR5X/NoC >= 9.6 GB/s
+    // (stock Android `ufshc@1d84000` "ufs-ddr" interconnect vote) regardless of GPU/UI/CPU load.
+    if (ufsActive) {
+        st.upStreak = streakCap;
+        st.downStreak = 0u;
+        return (st.state != 1) ? cfg.highKbps : 0u;
+    }
+
+    if (heavyCpu) {
+        if (st.upStreak < streakCap) ++st.upStreak;
+        if (st.upStreak >= needStreak) {
+            st.downStreak = 0u;
+            if (st.state != 1) {
+                return cfg.highKbps;
+            }
+        } else {
+            st.downStreak = (st.downStreak > 2u) ? static_cast<uint16_t>(st.downStreak - 2u) : 0u;
+        }
+    } else {
+        st.upStreak = 0u;
+        if (st.state == 1) {
+            if (++st.downStreak >= cfg.downStreakTicks) {
+                st.downStreak = 0u;
+                return cfg.lowKbps;
+            }
+        }
+    }
+    return 0u;
+}
+
+// ============================================================================
+// 13. Wave 3A (docs/34 T3.1) Pure Read-Only SPMI v8 ADC5-Gen3 & PMIC Temp-Alarm
+//     Decoders (Iron Law #1 Read-Only First: zero bus writes).
+//     Verified against capture/live.dts:13094-15290:
+//       - vadc@9000 (qcom,spmi-adc5-gen3): PPID 0x090 (adc-sdam0), 0x091 (adc-sdam1)
+//       - PMIC temp-alarm@a00: PPID 0x10a (pm8550), 0x30a/0x50a/0x60a/0x80a (pm8550ve),
+//                              0x70a (pm7550ba)
+// ============================================================================
+constexpr uint16_t kSpmiPpidAdcSdam0       = 0x090u;
+constexpr uint16_t kSpmiPpidAdcSdam1       = 0x091u;
+constexpr uint16_t kSpmiPpidPm8550Alarm    = 0x10au;
+constexpr uint16_t kSpmiPpidPm8550veDAlarm = 0x30au;
+constexpr uint16_t kSpmiPpidPm8550veFAlarm = 0x50au;
+constexpr uint16_t kSpmiPpidPm8550veGAlarm = 0x60au;
+constexpr uint16_t kSpmiPpidPm7550baAlarm  = 0x70au;
+constexpr uint16_t kSpmiPpidPm8550veIAlarm = 0x80au;
+
+inline bool isAllowedThermalNtcPpid(uint16_t ppid) {
+    switch (ppid) {
+    case kSpmiPpidAdcSdam0:
+    case kSpmiPpidAdcSdam1:
+    case kSpmiPpidPm8550Alarm:
+    case kSpmiPpidPm8550veDAlarm:
+    case kSpmiPpidPm8550veFAlarm:
+    case kSpmiPpidPm8550veGAlarm:
+    case kSpmiPpidPm7550baAlarm:
+    case kSpmiPpidPm8550veIAlarm:
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct Adc5Gen3SdamSnapshot {
+    uint8_t  perphType;
+    uint8_t  perphSubtype;
+    uint16_t sdamSizeBytes;
+    uint8_t  hs;
+    uint8_t  status1;
+    uint8_t  sid;
+    uint8_t  perphCh;
+    uint8_t  timerSel;
+    uint8_t  digParam;
+    uint8_t  fastAvg;
+    uint8_t  chSel;
+    uint8_t  delayCtl;
+    uint8_t  convReq;
+    uint16_t chData[8];
+    uint16_t nonZeroPayloadBytes;
+};
+
+inline void decodeAdc5Gen3SdamRo(const uint8_t sdam[256], Adc5Gen3SdamSnapshot &out) {
+    out.perphType     = sdam[0x04];
+    out.perphSubtype  = sdam[0x05];
+    out.sdamSizeBytes = static_cast<uint16_t>(sdam[0x44]) * 32u;
+    out.hs            = sdam[0x45];
+    out.status1       = sdam[0x46];
+    out.sid           = sdam[0x4f];
+    out.perphCh       = sdam[0x50];
+    out.timerSel      = sdam[0x51];
+    out.digParam      = sdam[0x52];
+    out.fastAvg       = sdam[0x53];
+    out.chSel         = sdam[0x54];
+    out.delayCtl      = sdam[0x55];
+    out.convReq       = sdam[0xe5];
+    for (unsigned i = 0u; i < 8u; ++i) {
+        const unsigned off = 0x5cu + i * 2u;
+        out.chData[i] = static_cast<uint16_t>(sdam[off]) |
+                        (static_cast<uint16_t>(sdam[off + 1u]) << 8);
+    }
+    uint16_t nz = 0u;
+    for (unsigned off = 0x40u; off < 0x100u; ++off) {
+        if (sdam[off] != 0u) ++nz;
+    }
+    out.nonZeroPayloadBytes = nz;
+}
+
+inline uint8_t decodePmicTempAlarmStage(uint8_t status1) {
+    return static_cast<uint8_t>(status1 & 0x03u);
+}
+
+// ============================================================================
+// 13b. Wave 3B (docs/34 T3.1) SPMI v8 ADC5-Gen3 (adc-sdam0 PPID=0x090, EE=0)
+//      Immediate PBS Conversion & adcmap7_100k (-40..+127 C) Thermistor Scaling
+//      Verified byte-for-byte against OPD2515 qcom-spmi-adc5-gen3.ko & qcom-vadc-common.ko.
+// ============================================================================
+constexpr uint16_t kAdc5ChSysTherm0   = 0x044u; // PMK8550 AMUX1_THM_100K_PU
+constexpr uint16_t kAdc5ChWlanNtc     = 0x045u; // PMK8550 AMUX2_THM_100K_PU (wlan_ntc_usr)
+constexpr uint16_t kAdc5ChSysTherm3   = 0x144u; // PM8550  AMUX1_THM_100K_PU (SoC/PMIC board)
+constexpr uint16_t kAdc5ChOledNtc     = 0x146u; // PM8550  AMUX3_THM_100K_PU (oled_ntc_usr)
+constexpr uint16_t kAdc5ChBoardNtc    = 0x148u; // PM8550  AMUX5_THM_100K_PU (board_ntc_usr)
+constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm)
+
+// Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
+// NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).
+inline bool isAllowedAdc5Sdam0WriteOff(uint8_t off) {
+    return (off == 0x4bu) || (off == 0x4eu) ||
+           (off >= 0x4fu && off <= 0x55u) || (off == 0xe5u);
+}
+
+struct Adc5Gen3ImmediateCfg {
+    uint8_t regs[7]; // bytes for SDAM offsets 0x4f..0x55
+};
+
+// Build exact 7-byte RMW payload (0x4f..0x55) matching qcom-spmi-adc5-gen3.ko adc5_gen3_do_conversion:
+//   0x4f SID = sid & 0x1f (bus_id=0)
+//   0x50 PERPH_CH = 0x80 (EN_CTL=1, slot=0)
+//   0x51 TIMER_SEL = 0x01 (immediate)
+//   0x52 DIG_PARAM = (cur & 0xc3) | 0x18 (cal_method=1 ratiometric, decimation=2 = 1360)
+//   0x53 FAST_AVG  = (cur & 0x78) | 0x80 (FAST_AVG_EN=1, avg_samples=0 = 1 sample)
+//   0x54 CH_SEL    = chSel (reg & 0xff)
+//   0x55 DELAY_CTL = (cur & 0xf0) | 0x02 (hw_settle=2 = 200 us)
+inline void buildAdc5Gen3ImmediateCfg(uint16_t channelSpec,
+                                      const uint8_t curRegs[7],
+                                      Adc5Gen3ImmediateCfg &out) {
+    const uint8_t sid   = static_cast<uint8_t>((channelSpec >> 8) & 0x1fu);
+    const uint8_t chSel = static_cast<uint8_t>(channelSpec & 0xffu);
+    out.regs[0] = sid;
+    out.regs[1] = 0x80u;
+    out.regs[2] = 0x01u;
+    out.regs[3] = static_cast<uint8_t>((curRegs[3] & 0xc3u) | 0x18u);
+    out.regs[4] = static_cast<uint8_t>((curRegs[4] & 0x78u) | 0x80u);
+    out.regs[5] = chSel;
+    out.regs[6] = static_cast<uint8_t>((curRegs[6] & 0xf0u) | 0x02u);
+}
+
+// Exact 168-entry adcmap7_100k resistance LUT (ohms, -40..+127 C in 1 C steps)
+// extracted verbatim from OPD2515 qcom-vadc-common.ko .rodata.
+static constexpr uint32_t kAdcMap7_100k_Ohms[168] = {
+    4250657u, 3962085u, 3694875u, 3447322u, 3217867u, 3005082u, 2807660u, 2624405u, // -40..-33 C
+    2454218u, 2296094u, 2149108u, 2012414u, 1885232u, 1766846u, 1656598u, 1553884u, // -32..-25 C
+    1458147u, 1368873u, 1285590u, 1207863u, 1135290u, 1067501u, 1004155u,  944935u, // -24..-17 C
+     889550u,  837731u,  789229u,  743813u,  701271u,  661405u,  624032u,  588982u, // -16.. -9 C
+     556100u,  525239u,  496264u,  469050u,  443480u,  419448u,  396851u,  375597u, //  -8.. -1 C
+     355598u,  336775u,  319052u,  302359u,  286630u,  271806u,  257829u,  244646u, //  +0.. +7 C
+     232209u,  220471u,  209390u,  198926u,  189040u,  179698u,  170868u,  162519u, //  +8..+15 C
+     154622u,  147150u,  140079u,  133385u,  127046u,  121042u,  115352u,  109960u, // +16..+23 C
+     104848u,  100000u,   95402u,   91038u,   86897u,   82965u,   79232u,   75686u, // +24..+31 C
+      72316u,   69114u,   66070u,   63176u,   60423u,   57804u,   55312u,   52940u, // +32..+39 C
+      50681u,   48531u,   46482u,   44530u,   42670u,   40897u,   39207u,   37595u, // +40..+47 C
+      36057u,   34590u,   33190u,   31853u,   30577u,   29358u,   28194u,   27082u, // +48..+55 C
+      26020u,   25004u,   24033u,   23104u,   22216u,   21367u,   20554u,   19776u, // +56..+63 C
+      19031u,   18318u,   17636u,   16982u,   16355u,   15755u,   15180u,   14628u, // +64..+71 C
+      14099u,   13592u,   13106u,   12640u,   12192u,   11762u,   11350u,   10954u, // +72..+79 C
+      10574u,   10209u,    9858u,    9521u,    9197u,    8886u,    8587u,    8299u, // +80..+87 C
+       8023u,    7757u,    7501u,    7254u,    7017u,    6789u,    6570u,    6358u, // +88..+95 C
+       6155u,    5959u,    5770u,    5588u,    5412u,    5243u,    5080u,    4923u, // +96..+103 C
+       4771u,    4625u,    4484u,    4348u,    4217u,    4090u,    3968u,    3850u, // +104..+111 C
+       3736u,    3626u,    3519u,    3417u,    3317u,    3221u,    3129u,    3039u, // +112..+119 C
+       2952u,    2868u,    2787u,    2709u,    2633u,    2560u,    2489u,    2420u, // +120..+127 C
+};
+
+// Piecewise linear interpolation matching qcom-vadc-common.ko qcom_vadc_map_voltage_temp.
+// scalePerDeg = 1024 produces Android thermal_zone Q10 units; scalePerDeg = 1000 produces true milli-C.
+inline bool scaleVadc7ThermGeneric(uint16_t rawCode, int32_t scalePerDeg, int32_t &outVal) {
+    if (rawCode == 0x8000u || rawCode >= 0x4000u) return false;
+    const uint64_t rOhm = (static_cast<uint64_t>(rawCode) * 100000ULL) /
+                          static_cast<uint64_t>(0x4000u - rawCode);
+    if (rOhm >= kAdcMap7_100k_Ohms[0]) {
+        outVal = -40 * scalePerDeg;
+        return true;
+    }
+    if (rOhm <= kAdcMap7_100k_Ohms[167]) {
+        outVal = 127 * scalePerDeg;
+        return true;
+    }
+    unsigned lo = 0u, hi = 167u;
+    while (lo + 1u < hi) {
+        const unsigned mid = (lo + hi) >> 1;
+        if (kAdcMap7_100k_Ohms[mid] >= rOhm) lo = mid;
+        else hi = mid;
+    }
+    const uint64_t r0 = kAdcMap7_100k_Ohms[lo];
+    const uint64_t r1 = kAdcMap7_100k_Ohms[hi];
+    const int64_t y0 = static_cast<int64_t>(static_cast<int32_t>(lo) - 40) * scalePerDeg;
+    if (r0 <= r1) {
+        outVal = static_cast<int32_t>(y0);
+        return true;
+    }
+    // Truncate-toward-zero division matching Linux div64_s64 in qcom_vadc_map_voltage_temp
+    const int64_t delta = (static_cast<int64_t>(r0 - rOhm) * scalePerDeg) / static_cast<int64_t>(r0 - r1);
+    outVal = static_cast<int32_t>(y0 + delta);
+    return true;
+}
+
+inline bool scaleVadc7ThermQ10(uint16_t rawCode, int32_t &outQ10) {
+    return scaleVadc7ThermGeneric(rawCode, 1024, outQ10);
+}
+
+inline bool scaleVadc7ThermMilliC(uint16_t rawCode, int32_t &outMilliC) {
+    return scaleVadc7ThermGeneric(rawCode, 1000, outMilliC);
+}
+
+inline bool scaleVadc7ThermDeciC(uint16_t rawCode, int32_t &outDeciC) {
+    int32_t mc = 0;
+    if (!scaleVadc7ThermMilliC(rawCode, mc)) return false;
+    outDeciC = (mc >= 0) ? ((mc + 50) / 100) : ((mc - 50) / 100);
+    return true;
+}
+
+// Select Stage 2 chassis shell temperature (deci-C) from physical board/OLED NTCs
+// with automatic fallback to battery + 2.0 C proxy when NTCs are disabled/invalid.
+    // Calibrated against live OPD2515 Android steady thermal snapshots: max(board_ntc_usr, oled_ntc_usr)
+    // tracks max(shell_front, shell_back) within ~0.2 C at idle (30.4 vs 30.6 C) and steady load (36.2 vs 36.4 C);
+    // under rapid transient bursts outer shell still leads board NTC (docs/34:395).
+inline int32_t selectChassisShellTempDeciC(bool ntcEnabled,
+                                           bool boardValid, int32_t boardDeciC,
+                                           bool oledValid, int32_t oledDeciC,
+                                           bool batValid, int32_t batCentiC,
+                                           bool *outUsedNtc = nullptr) {
+    const auto plausible = [](int32_t d) -> bool { return d >= 50 && d <= 950; }; // 5.0..95.0 C
+    if (ntcEnabled) {
+        const bool bOk = boardValid && plausible(boardDeciC);
+        const bool oOk = oledValid  && plausible(oledDeciC);
+        if (bOk || oOk) {
+            if (outUsedNtc) *outUsedNtc = true;
+            if (bOk && oOk) return (boardDeciC >= oledDeciC) ? boardDeciC : oledDeciC;
+            return bOk ? boardDeciC : oledDeciC;
+        }
+    }
+    if (outUsedNtc) *outUsedNtc = false;
+    if (batValid) return (batCentiC / 10) + 20;
+    return kTsensInvalidDeciC;
+}
+
+// ============================================================================
+// 14. Wave 3B/4 (docs/34 T2.2 + T4.1) Alor (SM8845P) LLCC v6 & Gen8 6-bit SCID Helpers
+//     Verified byte-for-byte against OPD2515 llcc-qcom.ko (alor_data + llcc_v6_reg_offset)
+//     and msm_kgsl.ko (gen8_start):
+//       - 0x41000 + scid*0x40 = TRP_ATTR0 (res_ways = 0)
+//       - 0x41008 + scid*0x40 = TRP_ATTR2 (bonus_ways = 0x00ffffff, 24 ways = 6 MiB)
+//       - 0x41010 + scid*0x40 = TRP_ATTR1 (mode | probe<<4 | fixed<<8 | prio<<12)
+//       - 0x41014 + scid*0x40 = TRP_ATTR3 (((max_cap_kb << 10) / banks) >> 6)
+// ============================================================================
+constexpr uint32_t kAlorLlccCpussScid     = 1u;  // UID 1,  4608 KiB, fixed=0, wrEn=1, stl=1, activate_on_init=1
+constexpr uint32_t kAlorLlccGpuScid       = 9u;  // UID 12, 4608 KiB, fixed=1, wrC=1
+constexpr uint32_t kAlorLlccGpuHtwScid    = 11u; // UID 11,  256 KiB, fixed=1, wrC=0
+constexpr uint32_t kAlorLlccCpussMaxCapKb = 4608u;
+constexpr uint32_t kAlorLlccGpuMaxCapKb   = 4608u;
+constexpr uint32_t kAlorLlccHtwMaxCapKb   = 256u;
+constexpr uint32_t kAlorLlccResWaysNone   = 0u;
+constexpr uint32_t kAlorLlccBonusAllWays  = 0x00ffffffu; // 24 ways (6 MiB total across 4 banks)
+
+inline constexpr uint32_t llccV6Attr1(uint8_t priority,
+                                      bool fixedSize,
+                                      uint8_t cacheMode = 0u,
+                                      uint8_t probeTargetWays = 0u) {
+    return static_cast<uint32_t>(cacheMode & 0xfu) |
+           (static_cast<uint32_t>(probeTargetWays & 0xfu) << 4) |
+           (fixedSize ? (1u << 8) : 0u) |
+           (static_cast<uint32_t>(priority & 0xfu) << 12);
+}
+
+constexpr uint32_t kAlorLlccAttr1Cpuss    = llccV6Attr1(1u, false); // 0x00001000 (alor_data[0]: fixed_size=0)
+constexpr uint32_t kAlorLlccAttr1Default  = llccV6Attr1(1u, true);  // 0x00001100 (alor_data[5,6]: fixed_size=1)
+
+struct LlccV6SliceSpec {
+    uint32_t scid;
+    uint32_t maxCapKb;
+    uint32_t resWays;
+    uint32_t bonusWays;
+    uint32_t attr1;
+    bool     writeScidEn;
+    bool     writeScidCacheableEn;
+    bool     staleEn;
+    bool     mruUncapEn;
+    bool     victPrio;
+};
+
+constexpr LlccV6SliceSpec kAlorLlccCpussSpec = {
+    kAlorLlccCpussScid, kAlorLlccCpussMaxCapKb, kAlorLlccResWaysNone, kAlorLlccBonusAllWays,
+    kAlorLlccAttr1Cpuss, true, false, true, true, true
+};
+constexpr LlccV6SliceSpec kAlorLlccGpuSpec = {
+    kAlorLlccGpuScid, kAlorLlccGpuMaxCapKb, kAlorLlccResWaysNone, kAlorLlccBonusAllWays,
+    kAlorLlccAttr1Default, false, true, false, true, true
+};
+constexpr LlccV6SliceSpec kAlorLlccHtwSpec = {
+    kAlorLlccGpuHtwScid, kAlorLlccHtwMaxCapKb, kAlorLlccResWaysNone, kAlorLlccBonusAllWays,
+    kAlorLlccAttr1Default, false, false, false, true, true
+};
+
+// Gen8 uses 6-bit SCID fields (scid & 0x3f) across CNTL1 (5 slots) and CNTL0 (EN=BIT(8) + 3 slots).
+inline uint32_t gen8GbifScacheCntl1(uint32_t scid) {
+    const uint32_t s = scid & 0x3fu;
+    return s | (s << 6) | (s << 12) | (s << 18) | (s << 24);
+}
+
+inline uint32_t gen8GbifScacheCntl0(uint32_t scid) {
+    const uint32_t s = scid & 0x3fu;
+    return (1u << 8) | (s << 10) | (s << 16) | (s << 22);
+}
+
+// LLCC v6 TRP_ATTR3_CFG: ((max_cap_kb << 10) / num_banks) >> 6 == (max_cap_kb * 16) / num_banks
+inline uint32_t llccV6Attr3Cap(uint32_t maxCapKb, uint32_t numBanks) {
+    if (numBanks == 0u) return 0u;
+    return (maxCapKb * 16u) / numBanks;
+}
+
+// ============================================================================
+// 15. Wave 3B (docs/34 T1.3) Gen8 Bandwidth-Aware Decoupled GPU DCVS
+//     Verified against OPD2515 msm_kgsl.ko & governor_gpubw_mon.ko.
+//     - Exact 11-level DT qcom,bus-table-ddr (live.dts:15959)
+//     - CX-domain GBIF 32B-beat bandwidth & gpubw_mon cur_ab (rounded up to 50 MB/s)
+//     - Decoupled (gx_perf_idx, bw_idx, ab_mbps) voting + closed-loop BW regression guard
+// ============================================================================
+constexpr uint32_t kAlorBusTableDdrCount = 11u;
+static constexpr uint32_t kAlorBusTableDdr[kAlorBusTableDdrCount] = {
+    0u, 2136718u, 5285156u, 6074218u, 6671875u, 8171875u,
+    10687500u, 12449218u, 14398437u, 16500000u, 18671875u
+};
+
+// Exact physical GBIF bandwidth in decimal MB/s (1 beat = 32 bytes; adreno_gpu_core_gen8_9_0.bus_width=0x20)
+inline uint32_t adrenoGbifBwMbps(uint64_t ramBeats, uint64_t spanNs) {
+    if (spanNs == 0ULL || ramBeats == 0ULL) return 0u;
+    const uint64_t mbps = (ramBeats * 32ULL * 1000ULL) / spanNs;
+    return (mbps > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(mbps);
+}
+
+// Exact governor_gpubw_mon cur_ab formula (MiB/s rounded UP to 50 MB/s multiple):
+//   ab = ((ram_beats / span_us) * 32 * 1,000,000) >> 20, rounded up to 50.
+inline uint32_t adrenoGbifCurAbMbps(uint64_t ramBeats, uint64_t spanNs) {
+    if (spanNs < 1000ULL || ramBeats == 0ULL) return 0u;
+    const uint64_t spanUs = spanNs / 1000ULL;
+    const uint64_t beatsPerUs = ramBeats / spanUs;
+    uint64_t ab = (beatsPerUs * 32ULL * 1000000ULL) >> 20;
+    if (ab > 0u) {
+        ab += 49ULL;
+        ab -= (ab % 50ULL);
+    }
+    return (ab > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(ab);
+}
+
+struct GpuBwDcvsState {
+    uint32_t curBwIdx;
+    uint32_t gxCapOpp;       // memory-bound GX ceiling (0 = uncapped)
+    uint32_t refBwMbps;      // latched BW upon entering memory-bound cap
+    uint16_t bwHoldTicks;     // down-hysteresis counter for elevated bwIdx
+    uint16_t memBoundTicks;   // entry streak counter for memory-bound GX cap
+    uint16_t bwDropStreak;    // consecutive ticks with >8% BW drop below entry refBwMbps
+    uint16_t stableHighTicks; // sustained high-BW ticks while gxCapOpp > floor -> step back down
+    uint16_t recoverTicks;    // cooldown before re-capping after BW regression abort
+    uint32_t lastBwMbps;
+    uint32_t lastWaitPct;
+    uint32_t lastAbMbps;
+    uint32_t capEntries;
+    uint32_t bwGuardAborts;
+
+    void init() {
+        curBwIdx      = 0u;
+        gxCapOpp      = 0u;
+        refBwMbps     = 0u;
+        bwHoldTicks     = 0u;
+        memBoundTicks   = 0u;
+        bwDropStreak    = 0u;
+        stableHighTicks = 0u;
+        recoverTicks    = 0u;
+        lastBwMbps    = 0u;
+        lastWaitPct   = 0u;
+        lastAbMbps    = 0u;
+        capEntries    = 0u;
+        bwGuardAborts = 0u;
+    }
+};
+
+// Decoupled Gen8 BW-DCVS step (~16 ms tick):
+// - Computes independent bus level (outBwIdx) & quantized AB (outAbMbps) from live GBIF beats.
+// - When bwDcvsEnable && !uiActive and workload is sustained memory-bound (busy>=85%, bw>=32 GB/s),
+//   caps GX down toward bwGxFloorOpp (default 10 = 826 MHz) while keeping bwIdx=10 (18.67 GB/s + ACV).
+// - Closed-loop BW guard: if measured bwMbps drops >8% below latched refBwMbps for 3 consecutive
+//   ticks while still busy, steps GX cap back UP +1 OPP so mixed compute+BW kernels never lose
+//   throughput; if high BW stabilizes for ~2.0s (125 ticks) without drops, steps GX cap back down
+//   toward bwGxFloorOpp so transient startup/background dips cannot pin GX high forever.
+inline void gpuBwDcvsStep(GpuBwDcvsState &st,
+                          uint32_t baseBwIdx,
+                          uint32_t maxBwIdx,
+                          uint32_t maxOpp,
+                          uint32_t busyPct,
+                          uint32_t bwMbps,
+                          uint32_t waitPct,
+                          uint32_t measuredAbMbps,
+                          bool uiActive,
+                          bool minBw,
+                          bool bwDcvsEnable,
+                          uint32_t bwGxFloorOpp,
+                          uint32_t &outGxCapOpp,
+                          uint32_t &outBwIdx,
+                          uint32_t &outAbMbps) {
+    st.lastBwMbps  = bwMbps;
+    st.lastWaitPct = waitPct;
+
+    if (minBw) {
+        st.curBwIdx        = 0u;
+        st.bwHoldTicks     = 0u;
+        st.memBoundTicks   = 0u;
+        st.bwDropStreak    = 0u;
+        st.stableHighTicks = 0u;
+        st.gxCapOpp        = 0u;
+        st.refBwMbps       = 0u;
+        st.lastAbMbps      = 0u;
+        outGxCapOpp        = maxOpp;
+        outBwIdx           = 0u;
+        outAbMbps          = 0u;
+        return;
+    }
+
+    if (!bwDcvsEnable) {
+        st.memBoundTicks   = 0u;
+        st.bwDropStreak    = 0u;
+        st.stableHighTicks = 0u;
+        st.gxCapOpp        = 0u;
+        st.refBwMbps       = 0u;
+        st.bwHoldTicks     = 0u;
+        st.curBwIdx        = (baseBwIdx <= maxBwIdx) ? baseBwIdx : maxBwIdx;
+        st.lastAbMbps      = 0u;
+        outGxCapOpp        = maxOpp;
+        outBwIdx           = st.curBwIdx;
+        outAbMbps          = 0u;
+        return;
+    }
+
+    // 1. Independent memory-bound GX cap (NEVER active during uiActive / 120 Hz touch/swap)
+    const uint32_t floorOpp = (bwGxFloorOpp >= 1u && bwGxFloorOpp < maxOpp) ? bwGxFloorOpp : maxOpp;
+    if (uiActive || busyPct < 70u || bwMbps < 20000u) {
+        st.memBoundTicks   = 0u;
+        st.bwDropStreak    = 0u;
+        st.stableHighTicks = 0u;
+        st.gxCapOpp        = 0u;
+        st.refBwMbps       = 0u;
+        if (st.recoverTicks > 0u) --st.recoverTicks;
+    } else if (st.gxCapOpp == 0u) {
+        if (st.recoverTicks > 0u) {
+            --st.recoverTicks;
+        } else if (busyPct >= 85u && bwMbps >= 32000u) {
+            if (++st.memBoundTicks >= 6u) { // ~96 ms sustained memory-bound confirmation
+                st.gxCapOpp        = floorOpp;
+                st.refBwMbps       = bwMbps;
+                st.memBoundTicks   = 0u;
+                st.bwDropStreak    = 0u;
+                st.stableHighTicks = 0u;
+                st.capEntries++;
+            }
+        } else {
+            st.memBoundTicks = 0u;
+        }
+    } else {
+        // Already capped: closed-loop BW regression guard (3 consecutive ticks >8% drop -> step GX cap UP!).
+        // Never ratchets refBwMbps upward on single-tick dispatch jitter; if bumped above floorOpp by a
+        // transient dip, 125 consecutive stable high-BW ticks (~2.0 s) re-probe downward toward floorOpp.
+        if (busyPct >= 85u && st.refBwMbps > 0u &&
+            static_cast<uint64_t>(bwMbps) * 100ULL < static_cast<uint64_t>(st.refBwMbps) * 92ULL) {
+            st.stableHighTicks = 0u;
+            if (++st.bwDropStreak >= 3u) {
+                st.bwDropStreak = 0u;
+                if (st.gxCapOpp < maxOpp) {
+                    st.gxCapOpp++;
+                    st.bwGuardAborts++;
+                    if (st.gxCapOpp >= maxOpp) {
+                        st.gxCapOpp     = 0u;
+                        st.refBwMbps    = 0u;
+                        st.recoverTicks = 30u; // ~480 ms cooldown before trying again
+                    }
+                }
+            }
+        } else {
+            st.bwDropStreak = 0u;
+            if (st.gxCapOpp > floorOpp && busyPct >= 85u && bwMbps >= 32000u) {
+                if (++st.stableHighTicks >= 125u) { // ~2.0 s stable -> step GX back down toward floorOpp
+                    st.stableHighTicks = 0u;
+                    st.gxCapOpp--;
+                    st.refBwMbps = bwMbps;
+                }
+            } else {
+                st.stableHighTicks = 0u;
+            }
+        }
+    }
+
+    outGxCapOpp = (st.gxCapOpp >= 1u && st.gxCapOpp < maxOpp) ? st.gxCapOpp : maxOpp;
+
+    // 2. Decoupled DDR/LLCC bus level selection (can exceed OPP's default baseBwIdx)
+    uint32_t wantBw = (baseBwIdx <= maxBwIdx) ? baseBwIdx : maxBwIdx;
+    if (st.gxCapOpp != 0u || bwMbps >= 45000u || (bwMbps >= 25000u && waitPct >= 20u)) {
+        wantBw = maxBwIdx; // 18.67 GB/s + ACV BIT(2)
+    } else if (bwMbps >= 15000u) {
+        const uint32_t midBw = (maxBwIdx >= 2u) ? (maxBwIdx - 2u) : maxBwIdx; // 14.40 GB/s
+        if (wantBw < midBw) wantBw = midBw;
+    }
+
+    if (wantBw >= st.curBwIdx) {
+        st.curBwIdx    = wantBw;
+        st.bwHoldTicks = 4u; // ~64 ms hold before stepping bus down
+    } else if (st.bwHoldTicks > 0u) {
+        --st.bwHoldTicks;
+    } else {
+        st.curBwIdx = wantBw;
+    }
+
+    outBwIdx = st.curBwIdx;
+    outAbMbps = measuredAbMbps;
+    st.lastAbMbps = outAbMbps;
+}
+
+// ============================================================================
+// 16. Wave 4B (docs/34 T4.3) AMP Background-QoS Cluster Frequency Cap
+//     Pairs with XNU sched_edge AMP stratification (0033 patch: DF/UT/BG -> E-cluster
+//     cpu0..5 with E->P weighted_spill on FIXPRI..DF and no_spill on UT/BG; FG/IN &
+//     user FIXPRI -> P-cluster cpu6..7) so pure QOS_CLASS_BACKGROUND work
+//     on Perf cluster (d0) is capped to ~1.80 GHz (~48% of Prime 3.80 GHz UI QoS),
+//     cutting BG power while lifting IMMEDIATELY (0-tick lag) on any FG/IN/DF/RT/UI
+//     or touch/120Hz activity.
+// ============================================================================
+constexpr uint32_t kQosMaskBg = 0x01u; // PERFCONTROL_CLASS_BACKGROUND running on cluster
+constexpr uint32_t kQosMaskUt = 0x02u; // PERFCONTROL_CLASS_UTILITY running on cluster
+constexpr uint32_t kQosMaskFg = 0x04u; // non-IDLE/non-BG/non-UT running on another CPU or queued in FIXPRI..DF / RT
+
+struct BgCapConfig {
+    uint32_t capKhz         = 1805000u; // ~1.80 GHz on Perf cluster (~47.5% of Prime 3.80 GHz)
+    uint8_t  enterTicks     = 2u;       // 24 ms consecutive pure-BG before capping
+    uint8_t  idleExitTicks  = 2u;       // 24 ms idle decay to clear cap
+    bool     includeUtility = false;    // default: cap pure BACKGROUND only; leave UTILITY uncapped
+};
+
+struct BgCapState {
+    bool     active;
+    uint8_t  enterStreak;
+    uint8_t  idleStreak;
+    uint32_t capTicks;
+
+    void init() {
+        active      = false;
+        enterStreak = 0u;
+        idleStreak  = 0u;
+        capTicks    = 0u;
+    }
+};
+
+// Returns capKhz (> 0) when Perf cluster should be capped for pure BG work, or 0 for uncapped.
+inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
+                          uint32_t qosMask, bool enabled, bool uiActive) {
+    if (!enabled || uiActive || cfg.capKhz == 0u) {
+        st.active      = false;
+        st.enterStreak = 0u;
+        st.idleStreak  = 0u;
+        return 0u;
+    }
+    const bool hasFg = (qosMask & kQosMaskFg) != 0u;
+    const bool hasUt = (qosMask & kQosMaskUt) != 0u;
+    const bool hasBg = (qosMask & kQosMaskBg) != 0u;
+    // Instant 0-tick release whenever any FG/IN/DF/RT/KERNEL thread is running/queued,
+    // or when UTILITY runs and includeUtility is false.
+    if (hasFg || (hasUt && !cfg.includeUtility)) {
+        st.active      = false;
+        st.enterStreak = 0u;
+        st.idleStreak  = 0u;
+        return 0u;
+    }
+    const bool bgEligible = hasBg || (cfg.includeUtility && hasUt);
+    if (bgEligible) {
+        st.idleStreak = 0u;
+        if (!st.active) {
+            const uint8_t req = (cfg.enterTicks > 0u) ? cfg.enterTicks : 1u;
+            if (++st.enterStreak >= req) {
+                st.active = true;
+                st.enterStreak = req;
+            }
+        }
+    } else {
+        // Cluster completely idle (qosMask == 0): decay cleanly after idleExitTicks
+        st.enterStreak = 0u;
+        if (st.active) {
+            const uint8_t req = (cfg.idleExitTicks > 0u) ? cfg.idleExitTicks : 1u;
+            if (++st.idleStreak >= req) {
+                st.active     = false;
+                st.idleStreak = 0u;
+            }
+        }
+    }
+    if (st.active) {
+        st.capTicks++;
+        return cfg.capKhz;
     }
     return 0u;
 }

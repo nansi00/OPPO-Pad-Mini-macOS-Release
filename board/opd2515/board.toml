@@ -96,9 +96,15 @@ dram_size = "0x80000000"
 panic_screen = false
 tools = true
 timeout = 3
-# WindowServer presents 8-bit BGRA so GopFramebuffer CPU presenter can scan out directly
-# (26C5035r dyld_shared_cache_arm64e.03 offset 0x5de1134: tbnz w8, #0 -> nop).
-text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
+# Signed-text fixups applied when each page passes code-signing validation:
+# 1. WindowServer presents 8-bit BGRA so GopFramebuffer CPU presenter can scan out directly
+#    (26C5035r dyld_shared_cache_arm64e.03 offset 0x5de1134: tbnz w8, #0 -> nop).
+# 2. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
+#    so Mac App Store recognizes installed apps across separate System/Data APFS containers.
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,
 # and live USB-C CDC-ACM console.
@@ -106,7 +112,7 @@ kernel_args = [
   "cpus=8",
   "smp=1",
   "armcpu-self-ipi=1",
-  "armcpu-diagnostics=1",
+  "armcpu-edge=1",
   "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
@@ -149,13 +155,16 @@ kernel_args = [
   "usbnet=1",
   "ufsprobe=1",
   "data-persist=2",
-  "gpuprobe=7",
+  # gpuprobe=215 (7 | 0x10 ACD | 0x40 GPU+HTW LLCC | 0x80 CPUSS LLCC): Wave 3A ACD + Wave 3B GPU/HTW LLCC (SCID 9/11) + Wave 4 T4.1 CPUSS LLCC (SCID 1 4.5MiB; reproducible E3 -15.5%..-20.8% 16MiB lat, -12.7% 8MiB lat, +6.3%..+14.4% 64MiB BW, 0 SMMU faults; 0x20 ACTLR kept OFF).
+  "gpuprobe=215",
   "touchprobe=2",
   "touchmode=1",
   "buttons=1",
   "tu-cb=0",
   "rproc=3",
-  "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd",
+  # Note: vmm-hide (including Apple ID / FairPlay / APNs / IDS / BT / AirDrop / AirPlay daemons)
+  # lives in PE_builtin_boot_args (KeyStoreProbe.cpp) so kernel_args stays well under 1023 B;
+  # passing an explicit vmm-hide=... on the command line overrides it.
   "awdl=1",
   "bt=1",
   "opd-stage7=2",

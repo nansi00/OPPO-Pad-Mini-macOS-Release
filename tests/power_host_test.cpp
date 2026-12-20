@@ -459,6 +459,427 @@ static void testAdrenoPhase4HfiAndAbq() {
     assert(gpuUp == 16500000u);
 }
 
+static void testWave1ThermalProfiles() {
+    // 1. Verify Balanced / Perf / Legacy presets
+    const auto &bal = thermalPolicyParams(kThermalProfileBalanced);
+    const auto &prf = thermalPolicyParams(kThermalProfilePerf);
+    const auto &leg = thermalPolicyParams(kThermalProfileLegacy);
+    assert(bal.gpuDecoupleDie && bal.gpuPassiveDeciC == 860 && bal.gpuCoolDeciC == 810);
+    assert(bal.dieSoftDeciC == 800 && bal.dieHotDeciC == 920 && bal.mcHotCapKhz[0] == 2800000u && bal.mcHotCapKhz[1] == 2500000u);
+    assert(prf.gpuDecoupleDie && prf.gpuPassiveDeciC == 980 && prf.gpuCoolDeciC == 930 && prf.shellOffsetDeciC == -20);
+    assert(prf.dieSoftDeciC == 840 && prf.dieHotDeciC == 950 && prf.mcHotCapKhz[0] == 0u && prf.mcHotCapKhz[1] == 0u);
+    assert(!leg.gpuDecoupleDie && leg.dieSoftDeciC == 750 && leg.mcHotCapKhz[0] == 2500000u && leg.mcHotCapKhz[1] == 2400000u);
+
+    // 2. Profile diePressure hysteresis: Balanced stays p=0 at 85 C (no 75 C cliff!)
+    uint8_t dp = 0u;
+    dp = diePressureStepProfile(850, dp, bal); assert(dp == 0u);
+    dp = diePressureStepProfile(880, dp, bal); assert(dp == 1u);
+    dp = diePressureStepProfile(840, dp, bal); assert(dp == 1u); // >= 83 C hyst
+    dp = diePressureStepProfile(820, dp, bal); assert(dp == 0u); // < 83 C
+    dp = diePressureStepProfile(920, 0u, prf); assert(dp == 0u); // Perf stays p=0 at 92 C
+    dp = diePressureStepProfile(940, 0u, prf); assert(dp == 1u);
+
+    // 3. CPU ThermalDomainCap with Balanced (80/86/92 C) vs Legacy (75/85/90 C):
+    //    At steady 79 C, Balanced stays fully uncapped (topSustained=20), while Legacy drops!
+    ThermalDomainCap tcBal = {}, tcLeg = {};
+    tcBal.init(20u, 11u);
+    tcLeg.init(20u, 11u);
+    for (int i = 0; i < 6; ++i) {
+        tcBal.step20ms(790, (i % 5) == 0, static_cast<uint64_t>(i) * 20ULL,
+                       bal.dieSoftDeciC, bal.dieCoolDeciC, bal.dieHotDeciC);
+        tcLeg.step20ms(790, (i % 5) == 0, static_cast<uint64_t>(i) * 20ULL,
+                       leg.dieSoftDeciC, leg.dieCoolDeciC, leg.dieHotDeciC);
+    }
+    assert(tcBal.effectiveCeiling() == 20u);
+    assert(tcLeg.effectiveCeiling() < 20u);
+    // Safety net preserved in Perf: 114 C hard floor still forces capIdx=0
+    ThermalDomainCap tcSafe = {};
+    tcSafe.init(20u, 11u);
+    tcSafe.step20ms(1140, true, 100ULL, prf.dieSoftDeciC, prf.dieCoolDeciC, prf.dieHotDeciC);
+    assert(tcSafe.effectiveCeiling() == 0u);
+
+    // 4. GPU DCVS decoupling: NO 75 C / 795 MHz sawtooth; smooth 1-OPP glide in deadband
+    static constexpr uint32_t kOppMhz[18] = {
+        0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225
+    };
+    GpuDcvsState g = {};
+    g.init(17u, 17u, 5u);
+    // At 83 C GPU die with shellPressure=0 (Balanced decoupled), GPU holds 1225 MHz (OPP 17)
+    uint32_t opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 830, true,
+                               0u, 100ULL, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz);
+    assert(opp == 17u);
+    // At 86 C GPU die (Balanced passive trip): steps down smoothly 1 OPP per 100ms (17 -> 16 -> 15)
+    opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 860, true,
+                      0u, 200ULL, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz);
+    assert(opp == 16u);
+    opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 865, true,
+                      0u, 300ULL, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz);
+    assert(opp == 15u);
+    // Inside 81..86 C deadband (83.5 C): holds steady at OPP 15 with ZERO sawtooth oscillation!
+    for (uint64_t t = 400ULL; t <= 5000ULL; t += 100ULL) {
+        opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 835, true,
+                          0u, t, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz);
+        assert(opp == 15u);
+    }
+    // 5. Runtime profile switch Balanced -> Perf inside 93..98 C deadband MUST reset thermalCapOpp
+    uint32_t gpuGen = 0u;
+    assert(!gpuDcvsSyncProfileGen(g, gpuGen, 0u));
+    assert(g.thermalCapOpp == 15u);
+    assert(gpuDcvsSyncProfileGen(g, gpuGen, 1u)); // switched to Perf!
+    assert(g.thermalCapOpp == 17u && gpuGen == 1u);
+    // At 95.0 C (inside Perf 93..98 C deadband), GPU immediately runs uncapped OPP 17 instead of trapping at OPP 15
+    opp = gpuDcvsStep(kOppMhz, g, 15500000ULL, 16000000ULL, true, false, 950, true,
+                      0u, 5100ULL, 85u, prf.gpuPassiveDeciC, prf.gpuCoolDeciC, prf.gpuShellCapMhz);
+    assert(opp == 17u);
+
+    // 6. Stage 2 shellPressure=1 caps Balanced to 826 MHz (OPP 10) vs Perf to 891 MHz (OPP 11)
+    GpuDcvsState gB = {}, gP = {};
+    gB.init(17u, 17u, 5u);
+    gP.init(17u, 17u, 5u);
+    assert(gpuDcvsStep(kOppMhz, gB, 15500000ULL, 16000000ULL, true, false, 700, false,
+                       1u, 100ULL, 85u, bal.gpuPassiveDeciC, bal.gpuCoolDeciC, bal.gpuShellCapMhz) == 10u);
+    assert(gpuDcvsStep(kOppMhz, gP, 15500000ULL, 16000000ULL, true, false, 700, false,
+                       1u, 100ULL, 85u, prf.gpuPassiveDeciC, prf.gpuCoolDeciC, prf.gpuShellCapMhz) == 11u);
+}
+
+static void testWave1CpuOnlyDdrAuto() {
+    DdrCpuAutoConfig cfg{};
+    DdrAutoState st{};
+
+    // 1. Lazy idle: emits ZERO unsolicited RPMh votes at idle (bit-for-bit identical to ddr=0)
+    for (int i = 0; i < 50; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 200u, 50u, 400u, 0u) == 0u);
+    }
+    assert(st.state == -1);
+
+    // 2. 120 Hz heavy full-screen Metal (opd-bench-120hz: GPU 75%, WS ~65% -> sumBusy 1100):
+    //    MUST NOT upshift (zero +462.9 mW docs/33 T-4.2 regression!)
+    for (int i = 0; i < 100; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 650u, 100u, 1100u, 75u) == 0u);
+    }
+    assert(st.state == -1);
+
+    // 3. WorkBuddy / 120 Hz heavy Metal (GPU 65%, 1 core hot 920, sumBusy 2800 < 3200): defers to GMU!
+    for (int i = 0; i < 100; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 920u, 150u, 2800u, 65u) == 0u);
+    }
+    assert(st.state == -1);
+
+    // 4. Wave 4 T4.2: Brief single-core lit-idle daemon burst (9 ticks = 108 ms < 10 ticks = 120 ms)
+    //    or sub-900 permille busy at GPU=0: ignored! Eliminates false idle DDR upshifts.
+    for (int i = 0; i < 9; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 920u, 0u, 920u, 0u, false) == 0u);
+    }
+    assert(ddrAutoStepCpuOnly(cfg, st, 150u, 0u, 200u, 0u, false) == 0u && st.upStreak == 0u);
+    for (int i = 0; i < 20; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 880u, 0u, 880u, 0u, false) == 0u);
+    }
+
+    // 4b. Touch/fast-swap single-core UI spike (uiActive=true): strictly blocked from DDR upshift!
+    for (int i = 0; i < 50; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 950u, 0u, 950u, 0u, true) == 0u);
+    }
+    assert(st.state == -1);
+
+    // 5. Sustained single-core CPU memory sweep (GPU=0%, !uiActive, busiestPerf=920 for 10 ticks = 120 ms):
+    //    upshifts cleanly to 16.5 GB/s!
+    uint32_t up = 0u;
+    for (int i = 0; i < 9; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, st, 920u, 0u, 920u, 0u, false) == 0u);
+    }
+    up = ddrAutoStepCpuOnly(cfg, st, 920u, 0u, 920u, 0u, false);
+    assert(up == 16500000u);
+    st.state = 1;
+
+    // 5b. Multi-core pure CPU sweep (GPU=0%, sumBusy=2200 >= 1800) still upshifts fast in 5 ticks (60 ms)!
+    DdrAutoState stMc = {};
+    uint32_t mcUp = 0u;
+    for (int i = 0; i < 4; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, stMc, 800u, 600u, 2200u, 0u, false) == 0u);
+    }
+    mcUp = ddrAutoStepCpuOnly(cfg, stMc, 800u, 600u, 2200u, 0u, false);
+    assert(mcUp == 16500000u);
+
+    // 6. Quiet cooldown (with periodic 1-tick spikes) converges down to safe lit floor 4.8 GB/s
+    uint32_t dn = 0u;
+    for (int i = 0; i < 60; ++i) {
+        bool spike = (i % 15 == 7);
+        uint32_t v = ddrAutoStepCpuOnly(cfg, st, spike ? 900u : 150u, 0u, spike ? 900u : 200u, 0u);
+        if (v != 0u) { dn = v; st.state = 0; break; }
+    }
+    assert(dn == 4800000u && st.state == 0);
+
+    // 7. True CPU+GPU dual-burn (GPU 90% + 8-core CPU sumBusy 6500 >= 3200): upshifts to 16.5 GB/s!
+    uint32_t dualUp = 0u;
+    for (int i = 0; i < 5; ++i) {
+        dualUp = ddrAutoStepCpuOnly(cfg, st, 950u, 950u, 6500u, 90u);
+    }
+    assert(dualUp == 16500000u);
+
+    // 7b. Wave 4B P0 UFS DMA read interconnect guard: ufsActive=true triggers 0-tick upshift
+    //     even when CPU is idle and GPU/UI are active, then cleanly decays back to 4.8G after 40 ticks (480 ms)!
+    DdrAutoState stUfs = { 0, 0u, 0u };
+    assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 70u, true, true) == 16500000u);
+    stUfs.state = 1;
+    // Sustained UFS activity holds state=1 with downStreak=0
+    assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 70u, true, true) == 0u && stUfs.downStreak == 0u);
+    // Once UFS burst stops, decays back to 4.8 GB/s in exactly downStreakTicks (40 ticks = 480 ms)
+    for (uint32_t i = 0; i + 1u < cfg.downStreakTicks; ++i) {
+        assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 0u, false, false) == 0u);
+    }
+    assert(ddrAutoStepCpuOnly(cfg, stUfs, 50u, 0u, 80u, 0u, false, false) == 4800000u);
+
+    // 8. State sync after redundant auto=1 or manual 16.5G vote prevents permanent 16.5G pinning
+    DdrAutoState stSync = { -1, 0u, 0u };
+    ddrAutoSyncState(cfg, stSync, 16500000u);
+    assert(stSync.state == 1);
+    uint32_t syncDn = 0u;
+    for (int i = 0; i < 45; ++i) {
+        uint32_t v = ddrAutoStepCpuOnly(cfg, stSync, 100u, 50u, 200u, 0u);
+        if (v != 0u) { syncDn = v; break; }
+    }
+    assert(syncDn == 4800000u);
+    // Sync at 0 kbps preserves lazy idle state=-1
+    DdrAutoState stIdle = { -1, 0u, 0u };
+    ddrAutoSyncState(cfg, stIdle, 0u);
+    assert(stIdle.state == -1);
+
+    // 9. Wave 2 T2.1 one-hot BCM mask encoding & continuous ACV reconciliation
+    assert(cfg.acvPerfMask == 4u && cfg.upSumBusyPermille == 3200u);
+    assert(rpmhBcmMaskVoteWord(cfg.acvPerfMask, true)  == 0x60000004u);
+    assert(rpmhBcmMaskVoteWord(0x8u, true)  == 0x60000008u);
+    assert(rpmhBcmMaskVoteWord(0x4u, true)  == 0x60000004u);
+    assert(rpmhBcmMaskVoteWord(0x8u, false) == 0x40000000u);
+    assert(rpmhBcmMaskVoteWord(0x0u, true)  == 0x40000000u);
+    assert(ddrAcvDesiredMask(1, 4u) == 4u);
+    assert(ddrAcvDesiredMask(1, 0u) == 0u); // hot-disable `ddr acv auto 0` while state==1
+    assert(ddrAcvDesiredMask(1, 8u) == 8u); // live mask switch 4 -> 8 while state==1
+    assert(ddrAcvDesiredMask(0, 4u) == 0u); // released at 4.8G low floor
+    assert(ddrAcvDesiredMask(-1, 4u) == 0u); // released at unvoted idle
+}
+
+static void testWave3AThermalNtcRoDecoders() {
+    assert(isAllowedThermalNtcPpid(kSpmiPpidAdcSdam0));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidAdcSdam1));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550Alarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550veDAlarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550veFAlarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550veGAlarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm7550baAlarm));
+    assert(isAllowedThermalNtcPpid(kSpmiPpidPm8550veIAlarm));
+    assert(!isAllowedThermalNtcPpid(0x071u)); // RTC SDAM not in thermal NTC whitelist
+    assert(!isAllowedThermalNtcPpid(0x013u)); // PON not in thermal NTC whitelist
+    assert(!isAllowedThermalNtcPpid(0x38au)); // BT_EN not in thermal NTC whitelist
+
+    uint8_t sdam[256] = {};
+    sdam[0x04] = 0x2eu; // SDAM perph type
+    sdam[0x05] = 0x01u;
+    sdam[0x44] = 0x04u; // 4 * 32 = 128 B
+    sdam[0x45] = 0x01u; // HS ready
+    sdam[0x46] = 0x02u;
+    sdam[0x4f] = 0x01u; // SID 1 (PM8550)
+    sdam[0x50] = 0x00u;
+    sdam[0x54] = 0x48u; // board_ntc_usr (0x148)
+    sdam[0x55] = 0xc8u; // 200 us settle
+    sdam[0x5c] = 0x34u; sdam[0x5d] = 0x12u; // chData[0] = 0x1234
+    sdam[0x5e] = 0x78u; sdam[0x5f] = 0x56u; // chData[1] = 0x5678
+    sdam[0xe5] = 0x00u; // CONV_REQ idle
+    Adc5Gen3SdamSnapshot snap = {};
+    decodeAdc5Gen3SdamRo(sdam, snap);
+    assert(snap.perphType == 0x2eu && snap.perphSubtype == 0x01u);
+    assert(snap.sdamSizeBytes == 128u);
+    assert(snap.hs == 0x01u && snap.status1 == 0x02u);
+    assert(snap.sid == 0x01u && snap.chSel == 0x48u && snap.delayCtl == 0xc8u);
+    assert(snap.chData[0] == 0x1234u && snap.chData[1] == 0x5678u && snap.chData[2] == 0u);
+    assert(snap.nonZeroPayloadBytes == 10u);
+
+    assert(decodePmicTempAlarmStage(0x00u) == 0u);
+    assert(decodePmicTempAlarmStage(0x81u) == 1u);
+    assert(decodePmicTempAlarmStage(0xfau) == 2u);
+    assert(decodePmicTempAlarmStage(0xffu) == 3u);
+}
+
+static void testWave3BAdc5Gen3Ntc() {
+    // 1. Strict adc-sdam0 write offset whitelist (NEVER allows header 0x40..0x44 or TM regs)
+    assert(isAllowedAdc5Sdam0WriteOff(0x4bu));
+    assert(isAllowedAdc5Sdam0WriteOff(0x4eu));
+    for (uint8_t off = 0x4fu; off <= 0x55u; ++off) assert(isAllowedAdc5Sdam0WriteOff(off));
+    assert(isAllowedAdc5Sdam0WriteOff(0xe5u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x40u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x44u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x45u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x4cu));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x56u));
+    assert(!isAllowedAdc5Sdam0WriteOff(0x5cu));
+
+    // 2. Immediate PBS config builder (RMW preserves reserved bits)
+    const uint8_t cur[7] = { 0x00u, 0x00u, 0x00u, 0xc3u, 0x78u, 0x00u, 0xf0u };
+    Adc5Gen3ImmediateCfg cfg = {};
+    buildAdc5Gen3ImmediateCfg(kAdc5ChBoardNtc, cur, cfg);
+    assert(cfg.regs[0] == 0x01u); // SID 1
+    assert(cfg.regs[1] == 0x80u); // EN_CTL=1, slot 0
+    assert(cfg.regs[2] == 0x01u); // immediate timer
+    assert(cfg.regs[3] == 0xdbu); // (0xc3 & 0xc3) | 0x18
+    assert(cfg.regs[4] == 0xf8u); // (0x78 & 0x78) | 0x80
+    assert(cfg.regs[5] == 0x48u); // board_ntc_usr
+    assert(cfg.regs[6] == 0xf2u); // (0xf0 & 0xf0) | 0x02
+
+    // 3. Exact live OPD2515 Stock Android Q10 verification vectors (thermal_and_iio_live.txt)
+    struct Vec { uint16_t raw; int32_t wantQ10; int32_t wantDeciC; };
+    static constexpr Vec kVecs[] = {
+        { 0x2000u,  25600,  250 }, // R = 100k exact -> 25.0 C
+        { 0x1c71u,  30513,  298 }, // board_ntc_usr live
+        { 0x1c02u,  31128,  304 }, // oled_ntc_usr live
+        { 0x1b70u,  31939,  312 }, // sys-therm-0 live
+        { 0x19d8u,  34257,  335 }, // sys-therm-3 live
+        { 0x1b4cu,  32143,  314 }, // wlan_ntc_usr live
+        { 0x1a09u,  33972,  332 }, // sys-therm-8 live
+        { 0x3e88u, -40960, -400 }, // unpopulated open circuit (-40.0 C)
+    };
+    for (unsigned i = 0u; i < sizeof(kVecs) / sizeof(kVecs[0]); ++i) {
+        int32_t q10 = 0, deci = 0;
+        assert(scaleVadc7ThermQ10(kVecs[i].raw, q10));
+        assert(q10 == kVecs[i].wantQ10);
+        assert(scaleVadc7ThermDeciC(kVecs[i].raw, deci));
+        assert(deci == kVecs[i].wantDeciC);
+    }
+    int32_t dummy = 0;
+    assert(!scaleVadc7ThermQ10(0x4000u, dummy));
+    assert(!scaleVadc7ThermQ10(0x8000u, dummy));
+    assert(!scaleVadc7ThermDeciC(0xffffu, dummy));
+
+    // 4. Stage 2 chassis shell selection & fallback to bat + 2.0 C
+    bool usedNtc = false;
+    assert(selectChassisShellTempDeciC(true, true, 298, true, 304, true, 2960, &usedNtc) == 304 && usedNtc);
+    assert(selectChassisShellTempDeciC(true, true, 362, true, 339, true, 3500, &usedNtc) == 362 && usedNtc);
+    // Open-circuit (-40 C) rejected -> falls back to other valid NTC or battery + 2.0 C
+    assert(selectChassisShellTempDeciC(true, true, -400, true, 304, true, 2960, &usedNtc) == 304 && usedNtc);
+    assert(selectChassisShellTempDeciC(true, true, -400, false, 0, true, 2960, &usedNtc) == 316 && !usedNtc);
+    // Disabled via runtime hot-switch -> battery + 2.0 C
+    assert(selectChassisShellTempDeciC(false, true, 362, true, 339, true, 3500, &usedNtc) == 370 && !usedNtc);
+}
+
+static void testWave3BAlorLlccEncoding() {
+    // Verified byte-for-byte against OPD2515 msm_kgsl.ko gen8_start & llcc-qcom.ko alor_data + llcc_v6_reg_offset
+    assert(gen8GbifScacheCntl1(kAlorLlccGpuScid) == 0x09249249u);
+    assert(gen8GbifScacheCntl0(kAlorLlccGpuScid) == 0x02492500u);
+    assert(llccV6Attr3Cap(kAlorLlccCpussMaxCapKb, 4u) == 0x4800u);
+    assert(llccV6Attr3Cap(kAlorLlccGpuMaxCapKb, 4u) == 0x4800u);
+    assert(llccV6Attr3Cap(kAlorLlccHtwMaxCapKb, 4u) == 0x0400u);
+    assert(llccV6Attr3Cap(4608u, 0u) == 0u);
+
+    // Wave 4 T4.1: Exact TRP_ATTR1 (0x41010) & per-SCID global flag sign-off for CPUSS / GPU / GPUHTW
+    assert(llccV6Attr1(1u, false) == 0x00001000u); // CPUSS fixed_size=0
+    assert(llccV6Attr1(1u, true)  == 0x00001100u); // GPU & GPUHTW fixed_size=1
+    assert(kAlorLlccCpussSpec.scid == 1u && kAlorLlccCpussSpec.maxCapKb == 4608u);
+    assert(kAlorLlccCpussSpec.resWays == 0u && kAlorLlccCpussSpec.bonusWays == 0x00ffffffu);
+    assert(kAlorLlccCpussSpec.attr1 == 0x00001000u);
+    assert(kAlorLlccCpussSpec.writeScidEn && !kAlorLlccCpussSpec.writeScidCacheableEn && kAlorLlccCpussSpec.staleEn);
+    assert(kAlorLlccCpussSpec.mruUncapEn && kAlorLlccCpussSpec.victPrio);
+
+    assert(kAlorLlccGpuSpec.scid == 9u && kAlorLlccGpuSpec.attr1 == 0x00001100u);
+    assert(!kAlorLlccGpuSpec.writeScidEn && kAlorLlccGpuSpec.writeScidCacheableEn && !kAlorLlccGpuSpec.staleEn);
+
+    assert(kAlorLlccHtwSpec.scid == 11u && kAlorLlccHtwSpec.maxCapKb == 256u && kAlorLlccHtwSpec.attr1 == 0x00001100u);
+    assert(!kAlorLlccHtwSpec.writeScidEn && !kAlorLlccHtwSpec.writeScidCacheableEn && !kAlorLlccHtwSpec.staleEn);
+}
+
+static void testWave3BGen8BwDcvs() {
+    // 1. Exact 11-level DT bus table + gpubw_mon cur_ab rounding (66.76 GB/s -> 63,700 MB/s -> q=0xda5c)
+    assert(kAlorBusTableDdrCount == 11u);
+    assert(kAlorBusTableDdr[6] == 10687500u && kAlorBusTableDdr[10] == 18671875u);
+    // 2086 beats/us * 32 B = 66,752 MB/s decimal; (2086 * 32 * 1e6) >> 20 = 63,659 -> rounded up to 63,700
+    const uint64_t beats16ms = 2086ULL * 16000ULL;
+    assert(adrenoGbifBwMbps(beats16ms, 16000000ULL) == 66752u);
+    assert(adrenoGbifCurAbMbps(beats16ms, 16000000ULL) == 63700u);
+    const uint32_t voteW = adrenoGmuBwVoteWord(10u, 18671875u, false, true, 18671875u, 63700u);
+    assert((voteW & 0x1ffu) == 0x10au); // bwIdx=10 + AB_VALID=1
+    assert((voteW >> 16) == 0xda56u);   // (63700 * 65536000) / (4 * 18671875) = 55894 = 0xda56
+
+    // 2. Disabled mode is strict pass-through (zero behavioral change)
+    GpuBwDcvsState st = {};
+    st.init();
+    uint32_t gxCap = 0u, bwIdx = 0u, abMbps = 0u;
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, false, false, false, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 17u && bwIdx == 7u && abMbps == 0u && st.lastBwMbps == 60000u);
+
+    // 3. Memory-bound gpu_bw_30s (busy=99%, bw=60 GB/s, !uiActive) -> after 6 ticks caps GX=10 (826 MHz), pins bwIdx=10!
+    for (int t = 0; t < 6; ++t) {
+        gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    }
+    assert(gxCap == 10u && bwIdx == 10u && abMbps == 57200u && st.capEntries == 1u);
+
+    // 4. Closed-loop BW regression guard: single-tick jitter spike does NOT ratchet/abort;
+    //    3 consecutive ticks >8% drop (60000 -> 54000) steps GX cap back UP!
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 65000u, 25u, 62000u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 59500u, 25u, 56700u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 10u && st.bwGuardAborts == 0u); // no ratchet, stays locked at 826 MHz!
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 54000u, 20u, 51500u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 10u && st.bwGuardAborts == 0u); // 1/3 ticks debounced
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 54000u, 20u, 51500u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 10u && st.bwGuardAborts == 0u); // 2/3 ticks debounced
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 54000u, 20u, 51500u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 11u && st.bwGuardAborts == 1u && bwIdx == 10u); // 3/3 ticks triggers guard!
+
+    // 4b. Step-down re-probe recovery (BLOCK 5 fix): after 125 consecutive stable high-BW ticks (~2.0s)
+    //     without dipping, gxCap steps cleanly back down toward floorOpp (11 -> 10) instead of ratcheting forever.
+    for (int t = 0; t < 124; ++t) {
+        gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    }
+    assert(gxCap == 11u);
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 10u && bwIdx == 10u);
+
+    // 5. uiActive (120 Hz Metal / touch) IMMEDIATELY clears GX cap (zero UI impact)
+    gpuBwDcvsStep(st, 7u, 10u, 17u, 99u, 60000u, 25u, 57200u, true, false, true, 10u, gxCap, bwIdx, abMbps);
+    assert(gxCap == 17u);
+
+    // 6. Compute-bound gpu_alu_180s (busy=99%, bw=2 GB/s) -> NEVER enters memory-bound cap
+    st.init();
+    for (int t = 0; t < 20; ++t) {
+        gpuBwDcvsStep(st, 10u, 10u, 17u, 99u, 2000u, 1u, 1900u, false, false, true, 10u, gxCap, bwIdx, abMbps);
+    }
+    assert(gxCap == 17u && bwIdx == 10u && st.capEntries == 0u);
+}
+
+static void testWave4BBgCapPolicy() {
+    BgCapConfig cfg = {};
+    BgCapState st = {};
+    st.init();
+
+    // 1. Pure BG on Perf cluster requires enterTicks=2 consecutive ticks (24 ms)
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.active && st.capTicks == 1u);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.capTicks == 2u);
+
+    // 2. Instant 0-tick release when ANY FG/IN/DF/RT/other-KERNEL work arrives (even alongside BG)
+    assert(bgCapStep(cfg, st, kQosMaskBg | kQosMaskFg, true, false) == 0u && !st.active);
+    // Re-enter cleanly once FG clears
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.active);
+
+    // 3. Instant 0-tick release on uiActive (touch / HID / 120 Hz fast-swap)
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, true) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.active);
+
+    // 4. Default includeUtility=false releases immediately on UTILITY; includeUtility=true caps UT
+    assert(bgCapStep(cfg, st, kQosMaskBg | kQosMaskUt, true, false) == 0u && !st.active);
+    cfg.includeUtility = true;
+    assert(bgCapStep(cfg, st, kQosMaskUt, true, false) == 0u && !st.active);
+    assert(bgCapStep(cfg, st, kQosMaskUt, true, false) == cfg.capKhz && st.active);
+    cfg.includeUtility = false;
+
+    // 5. Idle decay clears cap cleanly after idleExitTicks=2 ticks (24 ms)
+    assert(bgCapStep(cfg, st, 0u, true, false) == cfg.capKhz && st.active);
+    assert(bgCapStep(cfg, st, 0u, true, false) == 0u && !st.active);
+
+    // 6. Hot-toggle off (`freq bgcap off`) releases immediately
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == 0u);
+    assert(bgCapStep(cfg, st, kQosMaskBg, true, false) == cfg.capKhz && st.active);
+    assert(bgCapStep(cfg, st, kQosMaskBg, false, false) == 0u && !st.active);
+}
+
 int main() {
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
@@ -473,6 +894,13 @@ int main() {
     testDdrBcmVoting();
     testChgSuspendGuardrails();
     testAdrenoPhase4HfiAndAbq();
-    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    testWave1ThermalProfiles();
+    testWave1CpuOnlyDdrAuto();
+    testWave3AThermalNtcRoDecoders();
+    testWave3BAdc5Gen3Ntc();
+    testWave3BAlorLlccEncoding();
+    testWave3BGen8BwDcvs();
+    testWave4BBgCapPolicy();
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }
