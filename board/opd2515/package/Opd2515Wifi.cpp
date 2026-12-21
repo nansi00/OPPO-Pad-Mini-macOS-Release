@@ -2177,10 +2177,12 @@ void wmiProcessOneEvent(bool verboseEvents) {
     } else if (evtId == kWmiEvtPeerCreateConf) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
         uint32_t st = (tlvLen >= 0x14u) ? rdLe32(tlvs + 0x10u) : 0u;
-        if (vdevId == 0u) {
+        // vdev 0 = STA peer, vdev 1 = AWDL beaconless-RAW BSS peer (wifiAwdlDoStart);
+        // the AWDL start path waits on this exact confirmation and was silently dropped.
+        if (vdevId == 0u || vdevId == 1u) {
             gWifi.peerCreateStatus = st;
             gWifi.gotPeerCreateConf = true;
-            sm8845_usbcon_printf("[wifi] WMI PEER_CREATE_CONF status=%u\r\n", st);
+            sm8845_usbcon_printf("[wifi] WMI PEER_CREATE_CONF vdev=%u status=%u\r\n", vdevId, st);
         }
     } else if (evtId == kWmiEvtPeerAssocConf) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
@@ -2192,7 +2194,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         }
     } else if (evtId == kWmiEvtPeerDeleteResp) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
-        if (vdevId == 0u) gWifi.gotPeerDeleteResp = true;
+        if (vdevId == 0u || vdevId == 1u) gWifi.gotPeerDeleteResp = true;
     } else if (evtId == kWmiEvtPeerStaKickout) {
         // Verified from wma_peer_sta_kickout_event_handler @ 0x389d90: +0x04 MAC(6B), +0x0c reason
         uint32_t reason = (tlvLen >= 0x10u) ? rdLe32(tlvs + 0x0cu) : 0u;
