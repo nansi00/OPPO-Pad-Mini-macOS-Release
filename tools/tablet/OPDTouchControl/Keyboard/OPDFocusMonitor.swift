@@ -706,6 +706,53 @@ final class OPDFocusMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
     }
 
+    /// Returns the visible interactive window belonging to OPDTouchControl that contains `pt`
+    /// (AppKit screen coordinates), if any. Calling AXUIElement* against our own PID from
+    /// a background queue causes HIServices to short-circuit in-process and invoke AppKit/SwiftUI
+    /// hit-testing off the main thread (data race / SIGSEGV / _MovableLock deadlock).
+    private func ownWindowContaining(_ pt: NSPoint) -> NSWindow? {
+        for win in NSApp.windows where win.isVisible && !win.ignoresMouseEvents {
+            if win.frame.contains(pt) {
+                return win
+            }
+        }
+        return nil
+    }
+
+    private func handleLocalOwnWindowDoubleTap(at clickLoc: NSPoint, window: NSWindow, isFollowup: Bool) {
+        guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else { return }
+        guard let textView = window.firstResponder as? NSTextView else {
+            return
+        }
+        let rectInWin = textView.convert(textView.bounds, to: nil)
+        let rectOnScreen = window.convertToScreen(rectInWin)
+        guard opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: rectOnScreen, tolerance: 48.0) else {
+            return
+        }
+        pendingDoubleTapUpCheck = false
+        cancelDoubleTapBurst()
+        hideWork?.cancel()
+        hideWork = nil
+        suppressedElementHash = 0
+        lastFocusedPID = ProcessInfo.processInfo.processIdentifier
+        lastFocusedFrameInScreen = rectOnScreen
+        lastInputContextKind = .normal
+        let now = CACurrentMediaTime()
+        let ctx = OPDFocusPerfContext(
+            trigger: isFollowup ? "doubleTap_local_up" : "doubleTap_local",
+            pid: ProcessInfo.processInfo.processIdentifier,
+            role: "AXTextField",
+            tTapDown: lastTapDownTime,
+            tEventStart: now,
+            tAxFetchMs: 0.0,
+            tEditableMs: 0.0,
+            focusedFrameInScreen: rectOnScreen,
+            inputContextKind: .normal
+        )
+        lastAutoShowTime = now
+        kbd.show(animated: true, perfContext: ctx)
+    }
+
     private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool, isFollowup: Bool) {
         guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
             pendingDoubleTapUpCheck = false
@@ -733,6 +780,17 @@ final class OPDFocusMonitor {
             kbd.show(animated: true, perfContext: ctx)
             return
         }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        if let ownWin = ownWindowContaining(clickLoc) {
+            handleLocalOwnWindowDoubleTap(at: clickLoc, window: ownWin, isFollowup: isFollowup)
+            return
+        }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPid {
+            if let keyWin = NSApp.keyWindow {
+                handleLocalOwnWindowDoubleTap(at: clickLoc, window: keyWin, isFollowup: isFollowup)
+            }
+            return
+        }
         guard AXIsProcessTrusted() else {
             pendingDoubleTapUpCheck = false
             opdKbdPerfLog("[kbd-focus] dbltap skip: not trusted")
@@ -744,7 +802,6 @@ final class OPDFocusMonitor {
         let t0 = CACurrentMediaTime()
         let sysElem = systemWideElement
         let fallbackPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? activePID
-        let selfPid = ProcessInfo.processInfo.processIdentifier
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         let shouldTryManualAx = !isFollowup && fallbackPid != 0 && fallbackPid != selfPid && !manualAxEnabledPIDs.contains(fallbackPid)
 
@@ -936,12 +993,18 @@ final class OPDFocusMonitor {
     }
 
     private func evaluateSystemFocusedElementAsync(trigger: String, allowHide: Bool, scheduleFollowupIfMiss: Bool = false, clickLoc: NSPoint? = nil) {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPid {
+            return
+        }
+        if let pt = clickLoc, ownWindowContaining(pt) != nil {
+            return
+        }
         evalGeneration &+= 1
         let gen = evalGeneration
         let t0 = CACurrentMediaTime()
         let sysElem = systemWideElement
         let fallbackPid = activePID
-        let selfPid = ProcessInfo.processInfo.processIdentifier
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         axQueue.async { [weak self] in
             let tAx0 = CACurrentMediaTime()
@@ -1303,128 +1366,6 @@ final class OPDFocusMonitor {
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work) // 160 ms anti-flicker debounce
-    }
-
-    // MARK: - Tier 1 Window Avoidance AX Helpers (Non-Activating, Off-Main-Thread)
-
-    struct AvoidedWindowRecord: @unchecked Sendable {
-        let windowElement: AXUIElement
-        let pid: pid_t
-        let originalFrameAppKit: CGRect
-        let appliedFrameAppKit: CGRect
-    }
-
-    private var avoidedWindow: AvoidedWindowRecord?
-
-    /// Attempts to gently lift/shrink the currently focused window via Accessibility so
-    /// `focusedFrame.minY >= keyboardFrame.maxY + 16pt` without stealing focus.
-    func applyDockedWindowAvoidance(keyboardFrameAppKit: CGRect, focusedFrameAppKit: CGRect) {
-        guard AXIsProcessTrusted(), let elem = lastFocusedElement,
-              let scr = NSScreen.screens.first ?? NSScreen.main else { return }
-        let primaryMaxY = scr.frame.maxY
-        let visibleAppKit = scr.visibleFrame
-        let pid = activePID
-        axQueue.async { [weak self] in
-            var winRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(elem, kAXWindowAttribute as CFString, &winRef) == .success,
-                  let wf = winRef, CFGetTypeID(wf) == AXUIElementGetTypeID() else { return }
-            let winEl = wf as! AXUIElement
-            AXUIElementSetMessagingTimeout(winEl, 0.04)
-
-            let role = Self.copyStringAttrStatic(winEl, attr: kAXRoleAttribute) ?? ""
-            let subrole = Self.copyStringAttrStatic(winEl, attr: kAXSubroleAttribute) ?? ""
-            let isMin = Self.copyBoolAttrStatic(winEl, attr: kAXMinimizedAttribute) ?? false
-            let isFS = Self.copyBoolAttrStatic(winEl, attr: "AXFullScreen") ?? false
-            guard !isMin, !isFS, (role.isEmpty || role == "AXWindow"),
-                  (subrole.isEmpty || subrole == "AXStandardWindow") else { return }
-
-            var posSettable = DarwinBoolean(false)
-            guard AXUIElementIsAttributeSettable(winEl, kAXPositionAttribute as CFString, &posSettable) == .success,
-                  posSettable.boolValue else { return }
-
-            guard let curQuartz = Self.copyRectAttrStatic(winEl) else { return }
-            let curAppKit = opdQuartzToAppKitRect(curQuartz, primaryScreenMaxY: primaryMaxY)
-
-            guard let plan = OPDViewportAvoidancePlanner.planDockedAvoidance(
-                windowFrame: curAppKit,
-                focusedFrame: focusedFrameAppKit,
-                keyboardFrame: keyboardFrameAppKit,
-                visibleScreenFrame: visibleAppKit,
-                clearance: 16.0
-            ) else { return }
-
-            let targetQuartz = opdAppKitToQuartzRect(plan.newWindowFrame, primaryScreenMaxY: primaryMaxY)
-            Self.setRectAttrStatic(winEl, quartzRect: targetQuartz, updateSize: plan.didShrink)
-            // Read back the actual WindowServer-clamped frame (e.g. menu bar / min-size clamp)
-            // so restoreDockedWindowAvoidance() never mistakes OS clamping for a manual user drag.
-            let actualQuartz = Self.copyRectAttrStatic(winEl) ?? targetQuartz
-            let actualAppKit = opdQuartzToAppKitRect(actualQuartz, primaryScreenMaxY: primaryMaxY)
-
-            let rec = AvoidedWindowRecord(
-                windowElement: winEl,
-                pid: pid,
-                originalFrameAppKit: curAppKit,
-                appliedFrameAppKit: actualAppKit
-            )
-            Task { @MainActor [weak self] in
-                if self?.avoidedWindow == nil {
-                    self?.avoidedWindow = rec
-                }
-            }
-        }
-    }
-
-    /// Restores the shifted window to its original frame on keyboard hide, UNLESS the user
-    /// manually dragged/resized the window in the meantime.
-    func restoreDockedWindowAvoidance() {
-        guard let rec = avoidedWindow else { return }
-        avoidedWindow = nil
-        guard let scr = NSScreen.screens.first ?? NSScreen.main else { return }
-        let primaryMaxY = scr.frame.maxY
-        axQueue.async {
-            AXUIElementSetMessagingTimeout(rec.windowElement, 0.04)
-            guard let curQuartz = Self.copyRectAttrStatic(rec.windowElement) else { return }
-            let curAppKit = opdQuartzToAppKitRect(curQuartz, primaryScreenMaxY: primaryMaxY)
-            guard let restoreAppKit = OPDViewportAvoidancePlanner.planDockedRestore(
-                originalFrame: rec.originalFrameAppKit,
-                appliedFrame: rec.appliedFrameAppKit,
-                currentFrame: curAppKit,
-                tolerance: 6.0
-            ) else { return }
-            let restoreQuartz = opdAppKitToQuartzRect(restoreAppKit, primaryScreenMaxY: primaryMaxY)
-            let sizeChanged = abs(restoreAppKit.width - curAppKit.width) > 1.0 ||
-                              abs(restoreAppKit.height - curAppKit.height) > 1.0
-            Self.setRectAttrStatic(rec.windowElement, quartzRect: restoreQuartz, updateSize: sizeChanged)
-        }
-    }
-
-    private nonisolated static func copyRectAttrStatic(_ el: AXUIElement) -> CGRect? {
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let pr = posRef, let sr = sizeRef,
-              CFGetTypeID(pr) == AXValueGetTypeID(), CFGetTypeID(sr) == AXValueGetTypeID() else {
-            return nil
-        }
-        var pt = CGPoint.zero
-        var sz = CGSize.zero
-        guard AXValueGetValue(pr as! AXValue, .cgPoint, &pt),
-              AXValueGetValue(sr as! AXValue, .cgSize, &sz) else { return nil }
-        return CGRect(origin: pt, size: sz)
-    }
-
-    private nonisolated static func setRectAttrStatic(_ el: AXUIElement, quartzRect: CGRect, updateSize: Bool) {
-        var pt = quartzRect.origin
-        if let pv = AXValueCreate(.cgPoint, &pt) {
-            _ = AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, pv)
-        }
-        if updateSize {
-            var sz = quartzRect.size
-            if let sv = AXValueCreate(.cgSize, &sz) {
-                _ = AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, sv)
-            }
-        }
     }
 
     private func cancelPendingDebounces() {

@@ -146,6 +146,21 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "extern char PE_builtin_boot_args[];",
                 "PE_parse_boot_argn_internal(PE_builtin_boot_args",
             ],
+            "0036-opd2515-reboot-android-0x3e-and-bootguard.patch": [
+                "REBOOT_REASON_ANDROID",
+                "0x3eu",
+                "reboot android",
+                "sm8845_usbcon_psci_reset",
+            ],
+            "0037-opd2515-ufs-esp-write-window.patch": [
+                "opd_ufs_is_gpt_basic_data_guid",
+                "opd_ufs_validate_fat32_bpb",
+                "opd_ufs_validate_esp_geometry",
+                "sm8845_ufs_esp_get_info",
+                "sm8845_ufs_esp_set_lease",
+                "sm8845_ufs_esp_write_blocks",
+                "OPD_UFS_ESP_MAX_LEASE_S",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
@@ -172,11 +187,14 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertIn('UNIXNU_URL="https://github.com/GuangYiDing/UniXNU.git"', setup_text)
         self.assertIn('UNIXNU_BRANCH="opd2515"', setup_text)
         self.assertRegex(setup_text, r'UNIXNU_COMMIT="[0-9a-f]{7,40}"')
+        self.assertIn('GBL_URL="https://github.com/GuangYiDing/gbl_root_canoe.git"', setup_text)
+        self.assertIn('GBL_BRANCH="opd2515"', setup_text)
+        self.assertRegex(setup_text, r'GBL_COMMIT="[0-9a-f]{7,40}"')
         self.assertIn("submodule sync --recursive", setup_text)
         self.assertIn("submodule update --init --recursive", setup_text)
 
         # Migrated patch directories must not linger to avoid dual-source drift.
-        for migrated in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k", "adrenometal"):
+        for migrated in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k", "adrenometal", "efisp"):
             self.assertFalse(
                 (PATCHES_DIR / migrated).exists(),
                 f"Stale migrated patch dir still exists: {PATCHES_DIR / migrated}",
@@ -280,6 +298,145 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         bt_svc = (BOARD_DIR / "package" / "Opd2515BtService.cpp").read_text(encoding="utf-8")
         self.assertIn("opd2515_bt_default_mac", bt_svc)
         self.assertIn('"unique-chip-id"', bt_svc)
+
+    def test_dualboot_ux_0x3e_scale4_and_boot_guard_contracts(self) -> None:
+        # 1. Both unixnu.toml.template copies stay in sync and carry [ui] scale = 4 + Boot Guard.
+        rel_tmpl = (RELEASE_ROOT / "releases" / "efi" / "unixnu.toml.template").read_text(encoding="utf-8")
+        brd_tmpl = (BOARD_DIR / "configs" / "unixnu.toml.template").read_text(encoding="utf-8")
+        self.assertEqual(rel_tmpl, brd_tmpl, "releases/efi and board/opd2515/configs unixnu.toml.template drifted")
+        self.assertRegex(rel_tmpl, r"(?m)^\[ui\]\s*$")
+        self.assertRegex(rel_tmpl, r"(?m)^scale\s*=\s*4\s*$")
+        self.assertRegex(rel_tmpl, r'(?m)^fallback\s*=\s*"macos-stable"\s*$')
+        self.assertRegex(rel_tmpl, r"(?m)^max_failures\s*=\s*2\s*$")
+
+        # 2. gbl_root_canoe fork (opd2515 branch) supports both 0x3d (GBL Fastboot)
+        #    and 0x3e (one-shot Normal Boot / Android) when checked out locally.
+        gbl_dir = next(
+            (
+                cand
+                for cand in (
+                    RELEASE_ROOT / "work" / "gbl_root_canoe",
+                    RELEASE_ROOT.parent / "work" / "gbl_root_canoe",
+                )
+                if (cand / "submodules" / "uefi" / "edk2" / "QcomModulePkg").is_dir()
+            ),
+            None,
+        )
+        if gbl_dir is not None:
+            qcom_pkg = gbl_dir / "submodules" / "uefi" / "edk2" / "QcomModulePkg"
+            gbl_src = "\n".join(
+                (qcom_pkg / rel).read_text(encoding="utf-8")
+                for rel in (
+                    "Application/LinuxLoader/LinuxLoader.c",
+                    "Application/LinuxLoader/SuperFbEntries.c",
+                    "Application/LinuxLoader/SuperFbMenu.h",
+                    "Library/FastbootLib/FastbootCmds.c",
+                    "Library/FastbootLib/FastbootMain.c",
+                )
+            )
+            for needle in (
+                "ResetReason == 0x3d",
+                "ResetReason == 0x3e",
+                "SfbLaunchNormalBootEntry",
+                "ABL_normal.efi",
+                "SfbLaunchEntry (&Menu.Entry[Match], TRUE, FALSE)",
+                "0x3d,0x3e-74ed59f",
+            ):
+                self.assertIn(needle, gbl_src, f"gbl_root_canoe fork missing {needle!r}")
+
+        # 3. prepare_esp_upgrade.ensure_ui_scale injects or updates [ui] scale cleanly.
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import prepare_esp_upgrade as peu
+        sample_no_ui = 'version = 1\n\n[boot]\ntimeout = 3\n\n[kits]\nautoload = false\n'
+        patched, changed = peu.ensure_ui_scale(sample_no_ui, 4)
+        self.assertTrue(changed)
+        self.assertIn("[ui]\nscale = 4\n", patched)
+        patched2, changed2 = peu.ensure_ui_scale(patched, 4)
+        self.assertFalse(changed2)
+        self.assertEqual(patched2, patched)
+        bg_patched, bg_changed = peu.ensure_boot_guard(patched2)
+        self.assertTrue(bg_changed)
+        self.assertIn('fallback = "macos-stable"\n', bg_patched)
+        self.assertIn("max_failures = 2\n", bg_patched)
+        bg_patched2, bg_changed2 = peu.ensure_boot_guard(bg_patched)
+        self.assertFalse(bg_changed2)
+        self.assertEqual(bg_patched2, bg_patched)
+
+    def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
+        board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
+
+        # 1. [adt.product.u32] invariants for OPD2515's 4-corner rounded display (no camera notch/island)
+        prod_m = re.search(r"\[adt\.product\.u32\](.*?)(?:\n\[|\Z)", board_toml, re.S)
+        self.assertIsNotNone(prod_m, "board.toml missing [adt.product.u32] section")
+        prod_sec = prod_m.group(1)
+        self.assertRegex(prod_sec, r'(?m)^"artwork-device-subtype"\s*=\s*1986\b')
+        self.assertRegex(prod_sec, r'(?m)^"has-round-cornered-mac-display"\s*=\s*1\b')
+        self.assertRegex(prod_sec, r'(?m)^"partially-occluded-display"\s*=\s*0\b')
+
+        # 2. Validate every text_fixups entry against XNU native-text-fixup.patch constraints
+        tf_m = re.search(r"(?m)^text_fixups\s*=\s*\[(.*?)^\]", board_toml, re.S)
+        self.assertIsNotNone(tf_m, "board.toml missing text_fixups array")
+        tf_body = re.sub(r"#.*", "", tf_m.group(1))
+        entries = re.findall(r'"([^"]+)"', tf_body)
+        self.assertLessEqual(
+            len(entries), 32,
+            f"text_fixups exceeds CS_TEXT_FIXUP_MAX=32 ({len(entries)} entries)",
+        )
+        seen_keys: set[tuple[str, int]] = set()
+        parsed: dict[tuple[str, int], tuple[bytes, bytes]] = {}
+        for entry in entries:
+            self.assertLess(len(entry), 160, f"text_fixup entry exceeds 160-byte XNU buffer: {entry}")
+            parts = entry.split(",")
+            self.assertEqual(len(parts), 4, f"Malformed text_fixup entry: {entry}")
+            name, off_hex, orig_hex, repl_hex = parts
+            self.assertTrue(name, f"Empty target name in text_fixup: {entry}")
+            off = int(off_hex, 16)
+            self.assertEqual(off % 4, 0, f"Unaligned ARM64 instruction offset 0x{off:x} in {entry}")
+            orig = bytes.fromhex(orig_hex)
+            repl = bytes.fromhex(repl_hex)
+            self.assertEqual(len(orig), len(repl), f"Mismatched orig/repl length in {entry}")
+            self.assertGreater(len(orig), 0, f"Empty patch bytes in {entry}")
+            self.assertLessEqual(len(orig), 16, f"Fixup exceeds CS_TEXT_FIXUP_BYTES=16: {entry}")
+            self.assertNotEqual(orig, repl, f"No-op text_fixup entry: {entry}")
+            self.assertLessEqual(
+                (off & 0xFFF) + len(orig), 0x1000,
+                f"text_fixup crosses 4K page boundary: {entry}",
+            )
+            key = (name, off)
+            self.assertNotIn(key, seen_keys, f"Duplicate text_fixup target {name}+0x{off:x}")
+            seen_keys.add(key)
+            parsed[key] = (orig, repl)
+
+        # 3. Required rounded-corner, orientation-aware Menu Bar height & ATLM cursor fixups (26C5035r)
+        # CoreUI part=9 (Dynamic Island) suppression
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD28C), parsed)
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD7B4), parsed)
+        # SkyLight evaluate_display_parts 4-corner geometric-mean 117px radius
+        for base in (0x246C398, 0x246C40C, 0x246C480, 0x246C4F4):
+            self.assertIn(("dyld_shared_cache_arm64e.01", base), parsed)
+            self.assertIn(("dyld_shared_cache_arm64e.01", base + 0x10), parsed)
+        # SkyLight evaluate_display_parts orientation-aware Menu Bar height (Portrait 62pt / Landscape 40pt,
+        # external flat displays fall through to default 30pt)
+        for off in (0x246C614, 0x246C624, 0x246C634):
+            self.assertIn(("dyld_shared_cache_arm64e.01", off), parsed)
+        # SkyLight ATLM 117px 4-corner cursor clamping (get_simplified_corner_path 9 chunks + WSCursorRestriction commit)
+        for idx in range(9):
+            self.assertIn(("dyld_shared_cache_arm64e.01", 0x24C06E4 + idx * 16), parsed)
+        self.assertIn(("dyld_shared_cache_arm64e.01", 0x24C0AF8), parsed)
+        self.assertEqual(parsed[("dyld_shared_cache_arm64e.01", 0x24C0AF8)], (bytes.fromhex("60010037"), bytes.fromhex("20010037")))
+        # MenuBarAgent (+/-31.0 pt) + AppKit NSMenuBarRepresentation (+31.0 pt) outer horizontal padding
+        for off in (0x436410, 0x447874, 0x44802C, 0x448604, 0x448E74, 0x448E9C):
+            self.assertIn(("MenuBarAgent", off), parsed)
+            orig, repl = parsed[("MenuBarAgent", off)]
+            self.assertEqual(len(orig), 4)
+            o_word = int.from_bytes(orig, "little")
+            r_word = int.from_bytes(repl, "little")
+            self.assertEqual(o_word & 0xFFE01FE0, 0x1E601000)
+            self.assertEqual(r_word & 0xFFE01FE0, 0x1E601000)
+            self.assertEqual(o_word & 0x1F, r_word & 0x1F)
+            self.assertIn((o_word >> 13) & 0xFF, (0x34, 0xB4))
+            self.assertEqual((r_word >> 13) & 0xFF, ((o_word >> 13) & 0xFF) + 0x0B)
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x263F27C), parsed)
 
 
 if __name__ == "__main__":

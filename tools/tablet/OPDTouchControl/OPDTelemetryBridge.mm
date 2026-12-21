@@ -52,7 +52,9 @@ static const char *const kTsensNames[49] = {
     double _prevNetTs;
     BOOL _hasPrevNet;
 
+    double _lastSampleTs;
     double _lastIpsCheckTs;
+    BOOL _ipsScanInFlight;
     NSInteger _cachedNewIps;
     NSInteger _cachedTotalIps;
     NSArray<NSString *> *_cachedNewIpsNames;
@@ -128,8 +130,18 @@ static const char *const kTsensNames[49] = {
     if (interval < 0.25) interval = 0.25;
     _requestedInterval = interval;
     _requestedIncludeSubsys = includeSubsystems;
-    [self sampleNowIncludeSubsystems:includeSubsystems];
     [self armTimer];
+    if (!_latestSample) {
+        [self sampleNowIncludeSubsystems:includeSubsystems];
+    } else if ((CACurrentMediaTime() - _lastSampleTs) >= 0.9 || (includeSubsystems && _latestSubsystems.count == 0)) {
+        __weak __typeof__(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(self) s = weakSelf;
+            if (s && s->_requestedInterval > 0) {
+                [s sampleNowIncludeSubsystems:s->_requestedIncludeSubsys];
+            }
+        });
+    }
 }
 
 - (void)stopPolling {
@@ -215,10 +227,10 @@ static const char *const kTsensNames[49] = {
     if (outTx) *outTx = txBps;
 }
 
-- (void)refreshIpsCacheIfNeededWithUptimeMs:(uint64_t)uptimeMs force:(BOOL)force {
-    double now = CACurrentMediaTime();
-    if (!force && (now - _lastIpsCheckTs) < 10.0) return;
-    _lastIpsCheckTs = now;
+- (void)scanIpsWithUptimeMs:(uint64_t)uptimeMs
+                   outTotal:(NSInteger *)outTotal
+                     outNew:(NSInteger *)outNew
+                   outNames:(NSArray<NSString *> * _Nonnull * _Nonnull)outNames {
     NSString *userDir = [@"~/Library/Logs/DiagnosticReports" stringByExpandingTildeInPath];
     NSArray<NSString *> *dirs = @[
         @"/Library/Logs/DiagnosticReports",
@@ -228,15 +240,16 @@ static const char *const kTsensNames[49] = {
     NSInteger total = 0, recent = 0;
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableSet<NSString *> *seenDirs = [NSMutableSet set];
+    NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *dir in dirs) {
         if (dir.length == 0 || [seenDirs containsObject:dir]) continue;
         [seenDirs addObject:dir];
-        NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
         for (NSString *fn in items) {
             if (![fn hasSuffix:@".ips"]) continue;
             total++;
             NSString *full = [dir stringByAppendingPathComponent:fn];
-            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:full error:nil];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
             NSDate *mtime = attrs[NSFileModificationDate];
             if (mtime && [mtime compare:bootEst] != NSOrderedAscending) {
                 recent++;
@@ -244,9 +257,42 @@ static const char *const kTsensNames[49] = {
             }
         }
     }
-    _cachedTotalIps = total;
-    _cachedNewIps = recent;
-    _cachedNewIpsNames = [names copy];
+    if (outTotal) *outTotal = total;
+    if (outNew) *outNew = recent;
+    *outNames = [names copy];
+}
+
+- (void)refreshIpsCacheIfNeededWithUptimeMs:(uint64_t)uptimeMs force:(BOOL)force {
+    double now = CACurrentMediaTime();
+    if (force) {
+        _lastIpsCheckTs = now;
+        NSInteger total = 0, recent = 0;
+        NSArray<NSString *> *names = @[];
+        [self scanIpsWithUptimeMs:uptimeMs outTotal:&total outNew:&recent outNames:&names];
+        _cachedTotalIps = total;
+        _cachedNewIps = recent;
+        _cachedNewIpsNames = names;
+        return;
+    }
+    if (_ipsScanInFlight || (now - _lastIpsCheckTs) < 10.0) return;
+    _lastIpsCheckTs = now;
+    _ipsScanInFlight = YES;
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        __strong __typeof__(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSInteger total = 0, recent = 0;
+        NSArray<NSString *> *names = @[];
+        [strongSelf scanIpsWithUptimeMs:uptimeMs outTotal:&total outNew:&recent outNames:&names];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(self) s = weakSelf;
+            if (!s) return;
+            s->_cachedTotalIps = total;
+            s->_cachedNewIps = recent;
+            s->_cachedNewIpsNames = names;
+            s->_ipsScanInFlight = NO;
+        });
+    });
 }
 
 - (void)sampleNowIncludeSubsystems:(BOOL)includeSubsystems {
@@ -397,6 +443,7 @@ static const char *const kTsensNames[49] = {
     }
 
     _latestSample = s;
+    _lastSampleTs = CACurrentMediaTime();
 
     OPDTelemetryHistoryPoint *pt = [[OPDTelemetryHistoryPoint alloc] init];
     pt.timestamp = [NSDate timeIntervalSinceReferenceDate];
@@ -452,6 +499,21 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (BOOL)setHallEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0); }
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
+- (int32_t)readUsbOtgMode { return readSysctlInt("kern.opd2515.usb_otg", -1); }
+- (BOOL)setUsbOtgMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.usb_otg", mode); }
+- (int32_t)readUsbIdleTimeoutSec { return readSysctlInt("kern.opd2515.usb_idle_timeout", -1); }
+- (BOOL)setUsbIdleTimeoutSec:(int32_t)sec { return writeSysctlInt("kern.opd2515.usb_idle_timeout", sec); }
+- (int32_t)readUsbVbusMa { return readSysctlInt("kern.opd2515.usb_vbus_ma", -1); }
+- (BOOL)setUsbVbusMa:(int32_t)ma { return writeSysctlInt("kern.opd2515.usb_vbus_ma", ma); }
+- (nullable NSString *)readUsbStatusString {
+    return [self readSysctlString:@"kern.opd2515.usb_status" maxBytes:1024];
+}
+- (int32_t)readTorchLevel { return readSysctlInt("kern.opd2515.torch_level", -1); }
+- (BOOL)setTorchLevel:(int32_t)level { return writeSysctlInt("kern.opd2515.torch_level", level); }
+- (int32_t)readTorchMa { return readSysctlInt("kern.opd2515.torch_ma", 0); }
+- (nullable NSString *)readTorchStatusString {
+    return [self readSysctlString:@"kern.opd2515.torch_status" maxBytes:512];
+}
 
 - (uint64_t)readKlogHead {
     uint64_t v = 0;

@@ -52,6 +52,7 @@ UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
+KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
@@ -60,6 +61,10 @@ STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
+BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
+FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
+CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
+CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -481,6 +486,7 @@ def gate_c_host_unit_test(
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
+        ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
@@ -489,6 +495,10 @@ def gate_c_host_unit_test(
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
+        ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
+        ("flash_host_test", FLASH_HOST_TEST_CPP),
+        ("camera_host_test", CAMERA_HOST_TEST_CPP),
+        ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)
@@ -496,7 +506,7 @@ def gate_c_host_unit_test(
     def _run_cpp(label: str, src_path: Path):
         if not src_path.is_file():
             return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
-        deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR])
+        deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR, ROOT / "tools/tablet/OPDCamera"])
         flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
         key = _compute_cache_key(label, deps, ["clang++", *flags])
         if use_cache:
@@ -690,6 +700,51 @@ def gate_c_host_unit_test(
     if swift_interact.is_file() and swift_interact_test.is_file():
         jobs.append(lambda: _run_swift("interaction_core_swift_test", [swift_interact, swift_interact_test]))
 
+    swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
+    swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
+    if swift_onboard.is_file() and swift_onboard_test.is_file():
+        jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
+
+    swift_ota = ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift"
+    swift_ota_test = ROOT / "tests/ota_updater_swift_test.swift"
+    if swift_ota.is_file() and swift_ota_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "ota_updater_swift_test",
+                [swift_ota, swift_ota_test],
+                frameworks=["Foundation", "CryptoKit"],
+            )
+        )
+
+    swift_update_ui = ROOT / "tools/tablet/OPDTouchControl/OPDUpdateStateCore.swift"
+    swift_update_ui_test = ROOT / "tests/update_ui_state_swift_test.swift"
+    if swift_ota.is_file() and swift_update_ui.is_file() and swift_update_ui_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "update_ui_state_swift_test",
+                [swift_ota, swift_update_ui, swift_update_ui_test],
+                frameworks=["Foundation", "CryptoKit"],
+            )
+        )
+
+    ota_pipeline_test = ROOT / "tests/test_ota_pipeline.py"
+    if sys.platform == "darwin" and ota_pipeline_test.is_file():
+        ota_watched = [
+            ROOT / "scripts/build_ota_manifest.py",
+            ROOT / "scripts/prepare_esp_upgrade.py",
+            ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
+            ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
+            ROOT / "tools/tablet/OPDUpdater/main.swift",
+            ROOT / "board/opd2515/configs/unixnu.toml.template",
+        ]
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ota_pipeline",
+                ota_pipeline_test,
+                ota_watched,
+            )
+        )
+
     swift_ui_srcs = [
         kbd_dir / "OPDKeyboardEngine.swift",
         kbd_dir / "OPDKeyboardIPC.swift",
@@ -719,7 +774,10 @@ def gate_c_host_unit_test(
         kpatch_watched = [
             ROOT / "board/opd2515/patches/xnu/series",
             ROOT / "scripts/setup_build.sh",
+            ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+            ROOT / "board/opd2515/configs/unixnu.toml.template",
+            ROOT / "releases/efi/unixnu.toml.template",
             *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
         ]
         for sub in ("xnuprelink", "ramblock", "armsmmu4k"):

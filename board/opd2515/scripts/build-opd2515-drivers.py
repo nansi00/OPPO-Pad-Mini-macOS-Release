@@ -1057,11 +1057,22 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 # 3. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe)
 keystore_probe = KITS / 'KeyStoreProbe.cpp'
 compile_cpp(keystore_probe, OUT / 'KeyStoreProbe.o')
-keyevents = ROOT / 'build/apple-key-store-state'
-keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
+# Build a private copy of AppleKeyStoreState 309cf58, as for NativeLegacyDisplay.
+# Drop this backport once the OPD2515 pin includes UniXNU/AppleKeyStoreState#4.
+keyevents_original = ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
+keyevents_text = keyevents_original.read_text()
+state_check = '(int32_t)args->scalarInput[0] < -3'
+state_cases = keyevents_text.partition('case kSelExtendedDeviceState:')[2].partition('case kSelWrapKey:')[0]
+require(state_cases.count(state_check) == 1 and keyevents_text.count(state_check) == 1,
+        'AppleKeyStoreState query changed: recheck the OPD2515 system keychain backport')
+keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
+write_if_changed(keyevents_src, '#include "Opd2515KeyStoreState.h"\n' + keyevents_text.replace(
+    state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])'))
+compile_cpp(keyevents_src, BOARD_OUT / 'NativeKeyStoreEvents.o', ('-I', str(KITS)))
+keyevents_late = BOARD_OUT / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
-     keyevents / 'NativeKeyStoreEvents.o', keyevents_late])
+     BOARD_OUT / 'NativeKeyStoreEvents.o', keyevents_late])
 
 # 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
 # discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
@@ -1268,6 +1279,10 @@ fastchg_src = KITS / 'Opd2515FastChg.cpp'
 penchg_src = KITS / 'Opd2515PenChg.cpp'
 usb_src = KITS / 'Opd2515Usb.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
+bootguard_src = KITS / 'Opd2515BootGuard.cpp'
+flash_src = KITS / 'Opd2515Flash.cpp'
+camera_src = KITS / 'Opd2515Camera.cpp'
+camera_svc_src = KITS / 'Opd2515CameraService.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -1291,6 +1306,10 @@ board_tasks = [
     (compile_cpp, penchg_src, BOARD_OUT / 'Opd2515PenChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -1317,12 +1336,12 @@ try:
         stderr=subprocess.DEVNULL, text=True, timeout=5
     ).strip() or 'unknown'
     try:
-        OPD_BUILD_RELEASE = subprocess.check_output(
+        OPD_BUILD_RELEASE = os.environ.get('OPD_BUILD_RELEASE') or subprocess.check_output(
             ['git', '-C', str(_repo_dir), 'describe', '--tags', '--abbrev=0'],
             stderr=subprocess.DEVNULL, text=True, timeout=5
         ).strip() or 'v0.2.3'
     except Exception:
-        OPD_BUILD_RELEASE = 'v0.2.3'
+        OPD_BUILD_RELEASE = os.environ.get('OPD_BUILD_RELEASE') or 'v0.2.3'
 except Exception:
     OPD_BUILD_SHA = 'unknown'
     OPD_BUILD_RELEASE = 'v0.2.3'
@@ -1422,6 +1441,7 @@ run_parallel(board_tasks)
 
 agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
+camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
 audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
 vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
 run_parallel([
@@ -1431,6 +1451,9 @@ run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515Battery.cpp',
            BOARD_OUT / 'Opd2515Battery.o', battery_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515CameraService.cpp',
+           BOARD_OUT / 'Opd2515CameraService.o', camera_svc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515AudioDevice.cpp',
            BOARD_OUT / 'Opd2515AudioDevice.o', audio_dev_late]),
@@ -1883,6 +1906,10 @@ objects = [
     BOARD_OUT / 'Opd2515PenChg.o',
     BOARD_OUT / 'Opd2515Usb.o',
     BOARD_OUT / 'Opd2515Lpm.o',
+    BOARD_OUT / 'Opd2515BootGuard.o',
+    BOARD_OUT / 'Opd2515Flash.o',
+    BOARD_OUT / 'Opd2515Camera.o',
+    camera_svc_late,
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',
@@ -1968,7 +1995,8 @@ sources = [
     ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h',
     ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
     ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h',
-    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    keyevents_original,
+    KITS / 'Opd2515KeyStoreState.h',
     ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
     ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
     ram_block_src,
@@ -2009,6 +2037,14 @@ sources = [
     thermal_power_src,
     hwmon_src,
     KITS / 'Opd2515HwMon.h',
+    KITS / 'Opd2515Flash.h',
+    KITS / 'Opd2515FlashProto.h',
+    KITS / 'Opd2515Camera.h',
+    KITS / 'Opd2515CameraProto.h',
+    KITS / 'Opd2515CameraSensorTables.h',
+    flash_src,
+    camera_src,
+    camera_svc_src,
     KITS / 'Opd2515TelemetryProto.h',
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',

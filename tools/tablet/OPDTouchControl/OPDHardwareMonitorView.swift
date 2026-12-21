@@ -19,6 +19,20 @@ struct OPDHardwareMonitorView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    Text("实时遥测 · \(s.dpuRefreshHz) Hz")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("时间窗", selection: $telemetry.historyWindow) {
+                        ForEach(OPDHistoryWindow.allCases) { w in
+                            Text(w.label).tag(w)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 148)
+                }
                 if !s.kernelAvailable {
                     kernelUnavailableBanner
                 }
@@ -47,7 +61,7 @@ struct OPDHardwareMonitorView: View {
             Spacer()
         }
         .padding(12)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .opdMonitorCard(cornerRadius: 14)
     }
 
     // MARK: - Row 1: 4 Overview Gauges
@@ -120,7 +134,7 @@ struct OPDHardwareMonitorView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
         .padding(.horizontal, 8)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .opdMonitorCard(cornerRadius: 16)
     }
 
     // MARK: - Row 2: CPU 8-Core Matrix + PSCI | TSENS 49-Sensor Heatmap
@@ -209,7 +223,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .opdMonitorCard(cornerRadius: 16)
 
             // Right: TSENS 5-zone bars + 7x7 heatmap
             VStack(alignment: .leading, spacing: 10) {
@@ -260,7 +274,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .opdMonitorCard(cornerRadius: 16)
         }
     }
 
@@ -363,7 +377,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .opdMonitorCard(cornerRadius: 16)
 
             // Wi-Fi & Bluetooth
             wifiAndBtCard
@@ -407,7 +421,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .opdMonitorCard(cornerRadius: 16)
     }
 
     // MARK: - Row 4: ADSP Sensors + IMU Level | UFS / Iris 4 / Audio
@@ -448,7 +462,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .opdMonitorCard(cornerRadius: 16)
 
             VStack(alignment: .leading, spacing: 10) {
                 cardHeader("UFS 4.0 · Iris 4 · 音频", icon: "internaldrive", trailing: "QD=16")
@@ -458,7 +472,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .opdMonitorCard(cornerRadius: 16)
         }
     }
 
@@ -574,7 +588,7 @@ struct OPDHardwareMonitorView: View {
             }
         }
         .padding(14)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .opdMonitorCard(cornerRadius: 16)
     }
 
     // MARK: - Helpers
@@ -655,5 +669,17 @@ struct OPDHardwareMonitorView: View {
     private func fmtRate(_ kbps: Double) -> String {
         if kbps >= 1024 { return String(format: "%.1f MB/s", kbps / 1024.0) }
         return String(format: "%.0f KB/s", kbps)
+    }
+}
+
+/// Lightweight native macOS card chrome for scrolling monitor content.
+/// Avoids spawning 11 live CABackdropLayer GPU blur passes inside ScrollView
+/// (reserving Liquid Glass for window sidebar & toolbar chrome per macOS 27 HIG).
+private extension View {
+    func opdMonitorCard(cornerRadius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background(Color.primary.opacity(0.055), in: shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75))
     }
 }

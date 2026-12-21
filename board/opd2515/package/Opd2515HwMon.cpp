@@ -8,9 +8,14 @@
 //   - Throttles TSENS-v2 MMIO reads to >= 500 ms (unless forceTsens != 0).
 //   - Keeps all large structs in static BSS (never on kernel stack, Gate A <= 512 B).
 
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IORegistryEntry.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -21,9 +26,11 @@ extern "C" {
 }
 
 #include "Opd2515HwMon.h"
+#include "Opd2515Flash.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515Sensors.h"
+#include "Opd2515Usb.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiAwdlBridge.h"
 
@@ -90,6 +97,10 @@ extern volatile uint64_t opd2515_ufs_iokit_reads;
 extern volatile uint64_t opd2515_ufs_iokit_bytes;
 extern volatile uint32_t opd2515_ufs_iokit_read_errors;
 void     sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
+int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
+int      sm8845_ufs_esp_set_lease(uint32_t seconds);
+void     opd2515_esp_notify_rw_changed(void);
+const char *opd2515_root_policies_get_sha256(void);
 
 void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
                                uint32_t *outReadOk, uint32_t *outReadMiss);
@@ -97,6 +108,10 @@ void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
 void     opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive,
                                    uint8_t *outMasterOn, uint8_t *outSlaveOn,
                                    int32_t *outVbusMv, int32_t *outIbusMa);
+
+void     opd2515_boot_guard_format_status(char *buf, size_t cap);
+int      opd2515_boot_guard_is_confirmed(void);
+int      opd2515_boot_guard_ctl(int op);
 }
 
 namespace {
@@ -113,8 +128,12 @@ static Opd2515WifiStatus       gWifiStBuf = {};
 static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
 static char                    gWifiDiagBuf[1024] = {};
+static char                    gUsbStatusBuf[512] = {};
 static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
-static char                    gBuildInfoBuf[256] = {};
+static char                    gBuildInfoBuf[384] = {};
+static char                    gBootGuardBuf[256] = {};
+static char                    gFlashStatusBuf[256] = {};
+static char                    gBootSourceCached[16] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
 static struct sysctl_oid       gOidNode = {};
@@ -127,10 +146,20 @@ static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
+static struct sysctl_oid       gOidUsbOtg = {};
+static struct sysctl_oid       gOidUsbIdleTimeout = {};
+static struct sysctl_oid       gOidUsbVbusMa = {};
+static struct sysctl_oid       gOidUsbStatus = {};
 static struct sysctl_oid       gOidKlogHead = {};
 static struct sysctl_oid       gOidKlogSize = {};
 static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
+static struct sysctl_oid       gOidEspRwLease = {};
+static struct sysctl_oid       gOidBootGuard = {};
+static struct sysctl_oid       gOidBootGuardConfirm = {};
+static struct sysctl_oid       gOidTorchLevel = {};
+static struct sysctl_oid       gOidTorchMa = {};
+static struct sysctl_oid       gOidTorchStatus = {};
 
 static uint64_t hwmonNowMs() {
     uint64_t abstime = mach_absolute_time();
@@ -645,6 +674,46 @@ static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return err;
 }
 
+static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_usb_get_otg_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 2) return EINVAL;
+        if (opd2515_usb_set_otg_mode(val) != 0) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlUsbIdleTimeout(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_usb_get_idle_timeout_sec());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 3600) return EINVAL;
+        if (opd2515_usb_set_idle_timeout_sec(static_cast<uint32_t>(val)) != 0) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlUsbVbusMa(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_usb_get_vbus_ma());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 100 || val > 1500) return EINVAL;
+        if (opd2515_usb_set_vbus_ma(static_cast<uint32_t>(val)) != 0) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlUsbStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    memset(gUsbStatusBuf, 0, sizeof(gUsbStatusBuf));
+    opd2515_usb_format_status(gUsbStatusBuf, static_cast<uint32_t>(sizeof(gUsbStatusBuf)));
+    int err = SYSCTL_OUT(req, gUsbStatusBuf, strlen(gUsbStatusBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
 static int sysctlKlogHead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint64_t total = sm8845_usbcon_klog_info(nullptr);
     return SYSCTL_OUT(req, &total, sizeof(total));
@@ -718,16 +787,118 @@ static int sysctlKlog(struct sysctl_oid *, void *, int, struct sysctl_req *req) 
 #define OPD2515_BUILD_SHA "unknown"
 #endif
 
+__attribute__((noinline))
+static const char *detectBootSource() {
+    if (gBootSourceCached[0] != '\0') {
+        return gBootSourceCached;
+    }
+    char overrideArg[16] = {};
+    if (PE_parse_boot_argn("opd-boot-src", overrideArg, sizeof(overrideArg))) {
+        if (strcmp(overrideArg, "esp") == 0 || strcmp(overrideArg, "ramdisk") == 0) {
+            strlcpy(gBootSourceCached, overrideArg, sizeof(gBootSourceCached));
+            return gBootSourceCached;
+        }
+    }
+    bool isEsp = false;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        OSObject *prop = chosen->getProperty("darwinboot-identity-source");
+        if (OSData *d = OSDynamicCast(OSData, prop)) {
+            const char *s = static_cast<const char *>(d->getBytesNoCopy());
+            const unsigned len = d->getLength();
+            if (s && len >= 3u && s[0] == 'E' && s[1] == 'S' && s[2] == 'P' &&
+                (len == 3u || s[3] == '\0')) {
+                isEsp = true;
+            }
+        } else if (OSString *str = OSDynamicCast(OSString, prop)) {
+            if (strcmp(str->getCStringNoCopy(), "ESP") == 0) {
+                isEsp = true;
+            }
+        }
+        chosen->release();
+    }
+    strlcpy(gBootSourceCached, isEsp ? "esp" : "ramdisk", sizeof(gBootSourceCached));
+    return gBootSourceCached;
+}
+
 static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!gHwMonLock) return ENXIO;
     IOLockLock(gHwMonLock);
     uint32_t cap = 0u;
     (void)sm8845_usbcon_klog_info(&cap);
+    int espRw = 0;
+    const int espFound = sm8845_ufs_esp_get_info(nullptr, nullptr, &espRw, nullptr) ? 1 : 0;
+    const char *vrootSha = opd2515_root_policies_get_sha256();
+    if (!vrootSha || vrootSha[0] == '\0') vrootSha = "none";
+    const char *bootSrc = detectBootSource();
     snprintf(gBuildInfoBuf, sizeof(gBuildInfoBuf),
-             "release=%s sha=%s built=%s_%s model=OPD2515 klog_ring=%u abi=v%u",
-             OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA, __DATE__, __TIME__,
-             cap, OPD_TELEMETRY_ABI_VERSION);
+             "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u",
+             OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA, OPD2515_BUILD_SHA,
+             OPD_TELEMETRY_ABI_VERSION, bootSrc, vrootSha, espFound, espRw ? 1 : 0,
+             __DATE__, __TIME__, cap);
     int err = SYSCTL_OUT(req, gBuildInfoBuf, strlen(gBuildInfoBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
+static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint32_t rem = 0u;
+    int rw = 0;
+    const int found = sm8845_ufs_esp_get_info(nullptr, nullptr, &rw, &rem);
+    int32_t val = (found && rw) ? static_cast<int32_t>(rem) : 0;
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 180) return EINVAL;
+        int rc = sm8845_ufs_esp_set_lease(static_cast<uint32_t>(val));
+        if (rc == -2) return EINVAL;
+        if (rc != 0) return ENXIO;
+        opd2515_esp_notify_rw_changed();
+    }
+    return err;
+}
+
+static int sysctlBootGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    opd2515_boot_guard_format_status(gBootGuardBuf, sizeof(gBootGuardBuf));
+    int err = SYSCTL_OUT(req, gBootGuardBuf, strlen(gBootGuardBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
+static int sysctlBootGuardConfirm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = opd2515_boot_guard_is_confirmed();
+    int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 1 && val != 2) return EINVAL;
+    return (opd2515_boot_guard_ctl(val) == 0) ? 0 : EIO;
+}
+
+static int sysctlTorchLevel(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_flash_get_torch_level());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 4) return EINVAL;
+        if (opd2515_flash_set_torch_level(static_cast<uint32_t>(val)) != 0) return EIO;
+    }
+    return err;
+}
+
+static int sysctlTorchMa(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_flash_get_torch_ma());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 250) return EINVAL;
+        if (opd2515_flash_set_torch_ma(static_cast<uint32_t>(val), 0u) != 0) return EIO;
+    }
+    return err;
+}
+
+static int sysctlTorchStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    memset(gFlashStatusBuf, 0, sizeof(gFlashStatusBuf));
+    opd2515_flash_format_status(gFlashStatusBuf, static_cast<uint32_t>(sizeof(gFlashStatusBuf)));
+    int err = SYSCTL_OUT(req, gFlashStatusBuf, strlen(gFlashStatusBuf) + 1u);
     IOLockUnlock(gHwMonLock);
     return err;
 }
@@ -770,6 +941,7 @@ static void registerSysctls() {
     const int kRoInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRoQuad   = static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRwInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
 
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
@@ -780,10 +952,20 @@ static void registerSysctls() {
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
+    regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
+    regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
+    regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");
+    regChild(&gOidUsbStatus,   "usb_status",   kRoString, sysctlUsbStatus,   "A", "USB-C OTG live role, VBUS telemetry, idle countdown, and deny mask");
     regChild(&gOidKlogHead,    "klog_head",    kRoQuad,   sysctlKlogHead,    "Q", "Monotonic sm8845_usbcon kernel log byte offset");
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
-    regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, build timestamp, and klog ring size");
+    regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, ABI, boot source, vroot SHA-256, and ESP window state");
+    regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
+    regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
+    regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwInt, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
+    regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");
+    regChild(&gOidTorchMa,     "torch_ma",     kRwInt,    sysctlTorchMa,     "I", "PM8550 rear torch current in mA (0=off, 10..250mA)");
+    regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
 }
 
 static void registerBuiltins() {
