@@ -1563,6 +1563,51 @@ static int qbt_fw_sysctl_handler(struct sysctl_oid *oidp, void *arg1, int arg2, 
     return sysctl_handle_string(oidp, gFwLabel, sizeof(gFwLabel), req);
 }
 
+static int qbt_diag_sysctl_handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    char buf[224];
+    uint32_t madvEn = 0u, madvUsed = 0u;
+    for (uint32_t i = 0; i < OPD_BT_MULTI_ADV_MAX; ++i) {
+        if (gEngine.madv[i].used) madvUsed++;
+        if (gEngine.madv[i].used && gEngine.madv[i].enabled) madvEn++;
+    }
+    uint32_t fd48 = 0u, fd4a = 0u, fd4b = 0u, fd4d = 0u;
+    uint32_t vc = gEngine.vsc_stat_count;
+    if (vc > OPD_BT_VSC_SLOTS) vc = OPD_BT_VSC_SLOTS;
+    for (uint32_t i = 0; i < vc; ++i) {
+        uint16_t op = gEngine.vsc_stats[i].op;
+        if (op == 0xfd48u) fd48 = gEngine.vsc_stats[i].count;
+        else if (op == 0xfd4au) fd4a = gEngine.vsc_stats[i].count;
+        else if (op == 0xfd4bu) fd4b = gEngine.vsc_stats[i].count;
+        else if (op == 0xfd4du) fd4d = gEngine.vsc_stats[i].count;
+    }
+    int off = snprintf(buf, sizeof(buf),
+                       "up=%u lc=%u ad5=%u rms=%d madv=[en=%u/%u leg=%u act=%u hwOn=%u rot=%u tx=%u ok=%u err=%u q=%u sc=%u/%u fd=%u/%u/%u/%u] errs=[",
+                       gCtrlUp ? 1u : 0u, gEngine.le_conn_creating ? 1u : 0u,
+                       (unsigned)gEngine.madv_ad5_active, (int)gEngine.madv_rot_ms,
+                       madvEn, madvUsed,
+                       (gEngine.host_legacy_adv.used && gEngine.host_legacy_adv.enabled) ? 1u : 0u,
+                       (unsigned)gEngine.madv_active_idx, (unsigned)gEngine.hw_adv_on,
+                       gEngine.madv_rot_count, gEngine.madv_tx_cmds, gEngine.madv_cc_ok, gEngine.madv_cc_err,
+                       (unsigned)gEngine.chip_q_count, (unsigned)gEngine.hw_le_scan_on, (unsigned)gEngine.host_le_scan_on,
+                       fd48, fd4a, fd4b, fd4d);
+    if (off < 0) off = 0;
+    uint32_t ec = gEngine.chip_err_count;
+    if (ec > OPD_BT_ERR_SLOTS) ec = OPD_BT_ERR_SLOTS;
+    for (uint32_t i = 0; i < ec && i < 4u && (size_t)off + 18u < sizeof(buf); ++i) {
+        const OpdBtChipErrStat *es = &gEngine.chip_errs[i];
+        int n = snprintf(buf + off, sizeof(buf) - (size_t)off, "%s%04x:%02x*%u",
+                         i ? "," : "", es->op, es->status, es->count);
+        if (n > 0) off += n;
+    }
+    if ((size_t)off + 2u < sizeof(buf)) {
+        buf[off++] = ']';
+        buf[off] = '\0';
+    }
+    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+}
+
 static struct sysctl_oid gOidQbtBoot = {
     .oid_parent  = &sysctl__kern_children,
     .oid_number  = OID_AUTO,
@@ -1588,6 +1633,37 @@ static struct sysctl_oid gOidQbtFirmware = {
     .oid_arg1    = NULL, .oid_arg2 = 0,
     .oid_name    = "qbt_firmware", .oid_handler = qbt_fw_sysctl_handler,
     .oid_fmt     = "A", .oid_descr = "OPD2515 BT firmware build",
+    .oid_version = SYSCTL_OID_VERSION,
+};
+static int qbt_madv_ms_sysctl_handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+#pragma unused(oidp, arg1, arg2)
+    int val = (int)gEngine.madv_rot_ms;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err == 0 && req->newptr) {
+        if (val < -1) val = -1;
+        if (val > 10000) val = 10000;
+        gEngine.madv_rot_ms = (int32_t)val;
+        gEngine.madv_dirty = 1u;
+    }
+    return err;
+}
+
+static struct sysctl_oid gOidQbtDiag = {
+    .oid_parent  = &sysctl__kern_children,
+    .oid_number  = OID_AUTO,
+    .oid_kind    = (int)(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2),
+    .oid_arg1    = NULL, .oid_arg2 = 0,
+    .oid_name    = "qbt_diag", .oid_handler = qbt_diag_sysctl_handler,
+    .oid_fmt     = "A", .oid_descr = "OPD2515 BT Multi-Adv & HCI diagnostics",
+    .oid_version = SYSCTL_OID_VERSION,
+};
+static struct sysctl_oid gOidQbtMadvMs = {
+    .oid_parent  = &sysctl__kern_children,
+    .oid_number  = OID_AUTO,
+    .oid_kind    = (int)(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
+    .oid_arg1    = NULL, .oid_arg2 = 0,
+    .oid_name    = "qbt_madv_ms", .oid_handler = qbt_madv_ms_sysctl_handler,
+    .oid_fmt     = "I", .oid_descr = "OPD2515 BT Multi-Adv rotate ms (0=smart, -1=pause, >0=fixed)",
     .oid_version = SYSCTL_OID_VERSION,
 };
 
@@ -1625,6 +1701,8 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
     sysctl_register_oid(&gOidQbtBoot);
     sysctl_register_oid(&gOidQbtPowerOn);
     sysctl_register_oid(&gOidQbtFirmware);
+    sysctl_register_oid(&gOidQbtDiag);
+    sysctl_register_oid(&gOidQbtMadvMs);
 
     if (gBootReq) {
         uint8_t bootMac[6];

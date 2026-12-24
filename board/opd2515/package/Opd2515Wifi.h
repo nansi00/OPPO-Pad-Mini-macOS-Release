@@ -132,6 +132,8 @@ void opd2515_wifi_reset_state(void);
 bool opd2515_wifi_claim_recovery(void);
 void opd2515_wifi_release_recovery(void);
 void opd2515_wifi_format_diag(char *buf, uint32_t bufCap);
+uint32_t opd2515_wifi_awdl_get_tx_opt(void);
+void opd2515_wifi_awdl_set_tx_opt(uint32_t opt);
 
 #ifdef __cplusplus
 }

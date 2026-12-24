@@ -52,6 +52,7 @@ constexpr uint32_t kAwdlAfHdrLen       = 16u;
 constexpr uint32_t kAwdl80211MgmtHdr   = 24u;
 constexpr uint32_t kAwdl80211QosHdr    = 26u;
 constexpr uint32_t kAwdlRawDataHdrLen  = 26u + 8u + 8u; // 802.11 QoS(26) + LLC/SNAP(8) + AWDL Data(8) = 42 B
+constexpr uint32_t kAwdlNwifiDataHdrLen = 24u + 8u + 8u; // 802.11 NWifi(24, QoS stripped) + LLC/SNAP(8) + AWDL(8) = 40 B
 
 constexpr uint32_t kAwdlTuUs           = 1024u;
 constexpr uint32_t kAwdlAwPeriodTu     = 16u;
@@ -712,6 +713,182 @@ inline uint32_t encapEthToAwdlRaw80211(const uint8_t *eth, uint32_t ethLen,
     return total;
 }
 
+// Pack 1..N Ethernet frames to the same unicast DA into one IEEE 802.11 QoS-Data A-MSDU RAW frame
+// (fc=0x88 0x00, ToDS=0, FromDS=0, Addr3=kAwdlBssid, QoS=0x0080 [A-MSDU Present, TID=0]).
+// When count == 1, emits a standard single-MSDU frame via encapEthToAwdlRaw80211().
+inline uint32_t encapEthBatchToAwdlRawAmsdu80211(const uint8_t *const *eths,
+                                                 const uint32_t *ethLens,
+                                                 uint32_t count,
+                                                 const uint8_t bssid[6],
+                                                 uint16_t seq80211,
+                                                 uint16_t *ioAwdlDataSeq,
+                                                 uint8_t *out, uint32_t outCap,
+                                                 AwdlDropCounters *drops = nullptr) {
+    if (!eths || !ethLens || count == 0u || !out) return 0u;
+    if (count == 1u) {
+        uint16_t dseq = ioAwdlDataSeq ? (*ioAwdlDataSeq)++ : 0u;
+        return encapEthToAwdlRaw80211(eths[0], ethLens[0], bssid, seq80211, dseq, out, outCap, drops);
+    }
+    if (outCap < kAwdl80211QosHdr + 32u || !eths[0] || ethLens[0] < 14u) {
+        if (drops) drops->dataTxCap++;
+        return 0u;
+    }
+    const uint8_t *useBssid = bssid ? bssid : kAwdlBssid;
+
+    // 26B 802.11 QoS-Data A-MSDU header (ToDS=0, FromDS=0, QoS bit 7 = 0x80 A-MSDU Present)
+    memset(out, 0, kAwdl80211QosHdr);
+    out[0] = 0x88u;
+    out[1] = 0x00u;
+    memcpy(out + 4u,  eths[0] + 0u, 6u); // Addr1 = DA
+    memcpy(out + 10u, eths[0] + 6u, 6u); // Addr2 = SA
+    memcpy(out + 16u, useBssid, 6u);     // Addr3 = BSSID
+    wrLe16(out + 22u, static_cast<uint16_t>((seq80211 & 0x0fffu) << 4));
+    wrLe16(out + 24u, 0x0080u);          // QoS Control: TID 0 + A-MSDU Present (bit 7)
+
+    uint32_t pos = kAwdl80211QosHdr;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint8_t *e = eths[i];
+        const uint32_t elen = ethLens[i];
+        if (!e || elen < 14u || elen > 1518u) {
+            if (drops) drops->dataTxBadLen++;
+            return 0u;
+        }
+        const uint32_t payloadLen = elen - 14u;
+        const uint32_t subLen = 16u + payloadLen; // 8B LLC/SNAP + 8B AWDL Data Header + payload
+        const uint32_t rawSubTotal = 14u + subLen;
+        const uint32_t pad = (i + 1u < count) ? ((4u - (rawSubTotal & 3u)) & 3u) : 0u;
+        if (pos + rawSubTotal + pad > outCap) {
+            if (drops) drops->dataTxCap++;
+            return 0u;
+        }
+        uint8_t *sub = out + pos;
+        memcpy(sub + 0u, e + 0u, 6u);  // Subframe DA
+        memcpy(sub + 6u, e + 6u, 6u);  // Subframe SA
+        wrBe16(sub + 12u, static_cast<uint16_t>(subLen));
+        memcpy(sub + 14u, kAwdlLlcSnap, 8u);
+        wrLe16(sub + 22u, kAwdlDataMagicLe);
+        uint16_t dseq = ioAwdlDataSeq ? (*ioAwdlDataSeq)++ : 0u;
+        wrLe16(sub + 24u, dseq);
+        wrLe16(sub + 26u, 0x0000u);
+        sub[28] = e[12];
+        sub[29] = e[13];
+        if (payloadLen > 0u) memcpy(sub + 30u, e + 14u, payloadLen);
+        if (pad > 0u) memset(sub + rawSubTotal, 0, pad);
+        pos += rawSubTotal + pad;
+    }
+    return pos;
+}
+
+// Native-WiFi TX encapsulation matching Linux ath12k_dp_tx_encap_nwifi:
+// 24B 802.11 Data header (QoS subtype bit 0x80 cleared, 2B QoS Control omitted so WCN7750 TCL/TQM
+// re-inserts QoS Control + HW sequence number + TX Block-Ack / A-MPDU aggregation) + 8B SNAP + 8B AWDL.
+inline uint32_t encapEthToAwdlNwifi80211(const uint8_t *eth, uint32_t ethLen,
+                                         const uint8_t bssid[6], uint16_t awdlDataSeq,
+                                         uint8_t *out, uint32_t outCap,
+                                         AwdlDropCounters *drops = nullptr) {
+    if (!eth || ethLen < 14u || ethLen > 1518u) {
+        if (drops) drops->dataTxBadLen++;
+        return 0u;
+    }
+    const uint32_t payloadLen = ethLen - 14u;
+    const uint32_t total = kAwdlNwifiDataHdrLen + payloadLen;
+    if (!out || outCap < total) {
+        if (drops) drops->dataTxCap++;
+        return 0u;
+    }
+    const uint8_t *useBssid = bssid ? bssid : kAwdlBssid;
+
+    // 24B 802.11 Data header (ToDS=0, FromDS=0, QoS subtype bit cleared per ath12k_dp_tx_encap_nwifi)
+    memset(out, 0, kAwdl80211MgmtHdr);
+    out[0] = 0x08u; // Type=Data(2), Subtype=0 (HW adds QoS Control & sets 0x88 from TCL TID + peer QoS flag)
+    out[1] = 0x00u; // ToDS=0, FromDS=0
+    memcpy(out + 4u,  eth + 0u, 6u);   // Addr1 = DA
+    memcpy(out + 10u, eth + 6u, 6u);   // Addr2 = SA
+    memcpy(out + 16u, useBssid, 6u);   // Addr3 = BSSID (00:25:00:ff:94:73)
+
+    // 8B Apple AWDL LLC/SNAP
+    memcpy(out + 24u, kAwdlLlcSnap, 8u);
+
+    // 8B AWDL Data Header
+    wrLe16(out + 32u, kAwdlDataMagicLe);
+    wrLe16(out + 34u, awdlDataSeq);
+    wrLe16(out + 36u, 0x0000u);
+    out[38] = eth[12]; // EtherType BE16
+    out[39] = eth[13];
+
+    if (payloadLen > 0u) memcpy(out + 40u, eth + 14u, payloadLen);
+    return total;
+}
+
+// Parse a single-MSDU 802.11 RAW AWDL frame to check whether it is a pure cumulative IPv6 TCP ACK
+// (0-byte payload, pure ACK flag 0x10, no SACK option) eligible for defer-queue coalescing
+// (modeled on OPAirDrop-padmini opairshare_ackf_redundant; never touches dup-ACKs, SACKs, SYN/FIN/RST).
+struct AwdlPureTcpAckInfo {
+    const uint8_t *srcIp6 = nullptr;
+    const uint8_t *dstIp6 = nullptr;
+    uint16_t srcPort = 0u;
+    uint16_t dstPort = 0u;
+    uint32_t seq = 0u;
+    uint32_t ack = 0u;
+};
+
+inline uint32_t rdBe32(const uint8_t *p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+inline bool parseAwdlRawPureTcpAck(const uint8_t *raw, uint32_t rawLen, AwdlPureTcpAckInfo *out) {
+    // 26B QoS-Data + 8B LLC/SNAP + 8B AWDL + 40B IPv6 + >=20B TCP = 102B minimum
+    if (!raw || !out || rawLen < kAwdlRawDataHdrLen + 60u || rawLen > 180u) return false;
+    if (raw[0] != 0x88u || (raw[1] & 0x03u) != 0u) return false;
+    if ((raw[24] & 0x80u) != 0u) return false; // never touch A-MSDU
+    if (memcmp(raw + 26u, kAwdlLlcSnap, 8u) != 0) return false;
+    if (raw[34] != 0x03u || raw[40] != 0x86u || raw[41] != 0xddu) return false; // IPv6 only
+
+    const uint8_t *ip6 = raw + kAwdlRawDataHdrLen;
+    if ((ip6[0] >> 4) != 6u || ip6[6] != 6u) return false; // IPv6 + NextHdr == TCP (6)
+    const uint32_t ip6PayLen = rdBe16(ip6 + 4u);
+    if (ip6PayLen < 20u || kAwdlRawDataHdrLen + 40u + ip6PayLen > rawLen) return false;
+
+    const uint8_t *tcp = ip6 + 40u;
+    const uint32_t tcpHdrLen = static_cast<uint32_t>(tcp[12] >> 4) * 4u;
+    if (tcpHdrLen < 20u || tcpHdrLen != ip6PayLen) return false; // must be 0-byte payload
+    if (tcp[13] != 0x10u) return false; // pure ACK only (no SYN/FIN/RST/PSH/URG/ECE/CWR)
+
+    // Reject if TCP SACK option (kind == 5) is present so selective ACK info is never lost
+    uint32_t optOff = 20u;
+    while (optOff < tcpHdrLen) {
+        uint8_t kind = tcp[optOff];
+        if (kind == 0u) break;       // EOL
+        if (kind == 1u) { optOff++; continue; } // NOP
+        if (optOff + 1u >= tcpHdrLen) return false;
+        uint8_t olen = tcp[optOff + 1u];
+        if (olen < 2u || optOff + olen > tcpHdrLen) return false;
+        if (kind == 5u) return false; // SACK option
+        optOff += olen;
+    }
+
+    out->srcIp6  = ip6 + 8u;
+    out->dstIp6  = ip6 + 24u;
+    out->srcPort = rdBe16(tcp + 0u);
+    out->dstPort = rdBe16(tcp + 2u);
+    out->seq     = rdBe32(tcp + 4u);
+    out->ack     = rdBe32(tcp + 8u);
+    return true;
+}
+
+inline bool canSupersedeAwdlPureTcpAck(const uint8_t *oldRaw, uint32_t oldLen,
+                                       const uint8_t *newRaw, uint32_t newLen) {
+    AwdlPureTcpAckInfo o = {}, n = {};
+    if (!parseAwdlRawPureTcpAck(oldRaw, oldLen, &o)) return false;
+    if (!parseAwdlRawPureTcpAck(newRaw, newLen, &n)) return false;
+    if (o.srcPort != n.srcPort || o.dstPort != n.dstPort) return false;
+    if (o.seq != n.seq) return false;
+    if (memcmp(o.srcIp6, n.srcIp6, 16u) != 0 || memcmp(o.dstIp6, n.dstIp6, 16u) != 0) return false;
+    // Strict RFC 1982 signed delta > 0: never coalesce duplicate ACKs (n.ack == o.ack)
+    return static_cast<int32_t>(n.ack - o.ack) > 0;
+}
+
 // Decapsulate one or more AWDL RAW 802.11 Data/QoS-Data/A-MSDU frames into Ethernet frames.
 // Handles:
 //   - Standard Data (24B) / QoS-Data (26B) + optional HTC/Order (+4B)
@@ -942,6 +1119,7 @@ struct AwdlPeerEntry {
     uint32_t rxPsfCount = 0u;
     uint32_t rxMifCount = 0u;
     int32_t  lastRssi = -50;
+    int32_t  avgRssi = -50;
     uint32_t lastFreqMhz = 0u;
     uint8_t  masterChan = 0u;
     bool     hasChanSeq = false;
@@ -1070,8 +1248,11 @@ struct AwdlEngineState {
     }
 
     // Returns true if peerMac is expected to be tuned to `curChan` right now (or unknown/multicast).
-    // When false (peer is away on infra Ch 56 / Ch 6), caller defers unicast TX until peer enters `curChan`!
-    bool isPeerOnChanNow(const uint8_t peerMac[6], uint64_t nowLocalTsfUs, uint8_t curChan) const {
+    // When `zeroIsOnChan` is true (infra STA en0 is already on `curChan`, e.g. Ch 149), AWDL ChanSeq
+    // slot value 0 ("infrastructure / non-AWDL") keeps peer on `curChan`, so we ONLY defer across
+    // explicit other-channel slots (e.g. Ch 6 / Ch 56).
+    bool isPeerOnChanNow(const uint8_t peerMac[6], uint64_t nowLocalTsfUs,
+                         uint8_t curChan, bool zeroIsOnChan = false) const {
         if (!peerMac || (peerMac[0] & 1u) != 0u || curChan == 0u) return true;
         if (!hasMasterSyncPhase) return true;
         const AwdlPeerEntry *peer = nullptr;
@@ -1082,17 +1263,30 @@ struct AwdlEngineState {
             }
         }
         if (!peer || !peer->hasChanSeq) return true;
+        // Only apply master-aligned slot gating when peer shares our topMaster election tree;
+        // indexing a peer's chanSeq with a different master's AW clock phase inverts on/off slots.
+        if (memcmp(peer->topMaster, topMaster, 6u) != 0) return true;
+        auto slotOnChan = [&](uint8_t ch) -> bool {
+            return (ch == curChan) || (zeroIsOnChan && ch == 0u);
+        };
         bool hasCurChanAnywhere = false;
         for (uint32_t s = 0; s < 16u; ++s) {
-            if (peer->chanSeq[s] == curChan) { hasCurChanAnywhere = true; break; }
+            if (slotOnChan(peer->chanSeq[s])) { hasCurChanAnywhere = true; break; }
         }
         if (!hasCurChanAnywhere) return true; // never stall forever if peer doesn't advertise curChan
         uint16_t txDownTu = 0u;
         uint8_t slot = currentChanSeqSlot(nowLocalTsfUs, &txDownTu);
-        if (peer->chanSeq[slot] != curChan) return false;
-        // Avoid transmitting in the final 3 TU of a single-slot curChan window if the next slot hops away
+        if (!slotOnChan(peer->chanSeq[slot])) return false;
+        // Pre-hop guard band (12 TU ~ 12.3 ms): stop submitting new HW TX before peer hops away
+        // so bounded in-flight A-MSDUs (<=12) finish OTA TX & ACK cleanly on-channel.
         uint8_t nextSlot = static_cast<uint8_t>((slot + 1u) & 0x0fu);
-        if (txDownTu <= 3u && peer->chanSeq[nextSlot] != curChan) return false;
+        if (txDownTu <= 12u && !slotOnChan(peer->chanSeq[nextSlot])) return false;
+        // Post-hop settle guard (4 TU ~ 4.1 ms): give peer's radio time to retune onto curChan
+        // when entering from an off-channel slot before transmitting packed A-MSDUs.
+        const uint32_t eawTu = static_cast<uint32_t>(masterAwPeriodTu ? masterAwPeriodTu : kAwdlAwPeriodTu) *
+                               static_cast<uint32_t>(masterPresenceMode ? masterPresenceMode : 4u);
+        uint8_t prevSlot = static_cast<uint8_t>((slot + 15u) & 0x0fu);
+        if (eawTu > 4u && txDownTu > (eawTu - 4u) && !slotOnChan(peer->chanSeq[prevSlot])) return false;
         return true;
     }
 
@@ -1111,7 +1305,8 @@ struct AwdlEngineState {
         return nullptr;
     }
 
-    static constexpr int32_t kAwdlMinElectionRssi = -72;
+    static constexpr int32_t kAwdlCloseElectionRssi = -60;
+    static constexpr int32_t kAwdlMinElectionRssi   = -70;
 
     void recomputeElection() {
         const bool oldIsMaster = isMaster;
@@ -1126,35 +1321,29 @@ struct AwdlEngineState {
         memcpy(bestTop, selfMac, 6u);
         memcpy(bestSync, selfMac, 6u);
 
-        // Pass 1: prefer nearby peers (>= -72 dBm) so distant weak neighbors (-87..-89 dBm)
-        // never hijack our master election and cause SameTree=No / STALE RLFC.
-        bool foundNearby = false;
-        for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
-            const AwdlPeerEntry &p = peers[i];
-            if (!p.inUse || p.topMasterMetric == 0u) continue;
-            if (p.lastRssi < kAwdlMinElectionRssi) continue;
-            if (electionOutranks(p.topMasterMetric, p.topMaster, bestMetric, bestTop)) {
-                bestIsMaster = false;
-                memcpy(bestTop, p.topMaster, 6u);
-                memcpy(bestSync, p.mac, 6u);
-                bestMetric = p.topMasterMetric;
-                bestDist   = p.distToMaster + 1u;
-                foundNearby = true;
-            }
-        }
-        // Pass 2: fallback to weaker peers only if zero nearby peers outrank us.
-        if (!foundNearby) {
+        // 3-tier RSSI-guarded election (using EWMA avgRssi so single-frame spikes never hijack):
+        //   Tier 1 (>= -60 dBm): close-range AirDrop peers (e.g. desk iPhone/Mac -20..-55 dBm) ALWAYS
+        //                        win over distant neighbors (-65..-87 dBm) in adjacent rooms, even if
+        //                        those neighbors advertise higher wall-powered metrics (m=530..540).
+        //   Tier 2 (>= -70 dBm): medium-range fallback when no Tier-1 peer exists.
+        //   Tier 3 (any RSSI)  : far fallback only when no Tier-1/Tier-2 peer exists.
+        static constexpr int32_t kTierMin[3] = { kAwdlCloseElectionRssi, kAwdlMinElectionRssi, -128 };
+        for (uint32_t tier = 0u; tier < 3u; ++tier) {
+            bool foundInTier = false;
             for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
                 const AwdlPeerEntry &p = peers[i];
                 if (!p.inUse || p.topMasterMetric == 0u) continue;
+                if (p.avgRssi < kTierMin[tier]) continue;
                 if (electionOutranks(p.topMasterMetric, p.topMaster, bestMetric, bestTop)) {
                     bestIsMaster = false;
                     memcpy(bestTop, p.topMaster, 6u);
                     memcpy(bestSync, p.mac, 6u);
                     bestMetric = p.topMasterMetric;
                     bestDist   = p.distToMaster + 1u;
+                    foundInTier = true;
                 }
             }
+            if (foundInTier) break;
         }
 
         isMaster        = bestIsMaster;
@@ -1216,9 +1405,13 @@ struct AwdlEngineState {
             }
             memset(slot, 0, sizeof(*slot));
             slot->inUse = true;
-            slot->lastRssi = -50;
+            slot->lastRssi = rssiDbm;
+            slot->avgRssi  = rssiDbm;
             memcpy(slot->mac, srcMac, 6u);
             if (outWasNew) *outWasNew = true;
+        } else {
+            // 3/4 EWMA smoothing so a distant -81 dBm neighbor spiking for 1 frame cannot hijack Tier 1
+            slot->avgRssi = (slot->avgRssi * 3 + rssiDbm) / 4;
         }
 
         slot->lastSeenMs    = nowMs;
@@ -1251,8 +1444,8 @@ struct AwdlEngineState {
         }
 
         recomputeElection();
-        if (!isMaster && memcmp(slot->mac, topMaster, 6u) == 0) {
-            memcpy(syncAddr, slot->mac, 6u);
+        if (!isMaster && (memcmp(slot->mac, topMaster, 6u) == 0 || memcmp(slot->mac, syncAddr, 6u) == 0)) {
+            if (memcmp(slot->mac, topMaster, 6u) == 0) memcpy(syncAddr, slot->mac, 6u);
             if (rxTsfUs != 0u && pa.phyTxTime != 0u) {
                 int32_t d = static_cast<int32_t>(pa.phyTxTime - static_cast<uint32_t>(rxTsfUs));
                 masterTsfOffsetUs = static_cast<int64_t>(d);

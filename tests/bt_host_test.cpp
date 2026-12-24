@@ -849,6 +849,124 @@ void test_rampatch_container_retry() {
     }
 }
 
+void test_ble_legacy_plus_multiadv_rotation() {
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    EmitLog host;
+    auto drainChip = [&](uint32_t t, uint8_t *lastDataOut, uint8_t *lastAdvTypeOut) -> uint32_t {
+        uint32_t cnt = 0u;
+        uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+        uint32_t len = 0u;
+        while (opd_bt_pop_chip_cmd(&e, t + cnt * 2u, cmd, &len)) {
+            uint16_t op = opd_bt_rd16(cmd + 1u);
+            if (op == 0x2008u && lastDataOut) memcpy(lastDataOut, cmd + 5u, 31u);
+            if (op == 0x2006u && lastAdvTypeOut) *lastAdvTypeOut = cmd[8];
+            uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, cmd[1], cmd[2], 0x00 };
+            opd_bt_process_chip_pkt(&e, cc, sizeof(cc), t + cnt * 2u + 1u, EmitLog::emit, &host);
+            cnt++;
+        }
+        return cnt;
+    };
+    auto hostSendAndAck = [&](uint8_t *pkt, uint32_t len, uint32_t t) {
+        assert(opd_bt_process_host_pkt(&e, pkt, len, t, EmitLog::emit, &host));
+        uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, pkt[1], pkt[2], 0x00 };
+        opd_bt_process_chip_pkt(&e, cc, sizeof(cc), t + 1u, EmitLog::emit, &host);
+    };
+
+    // 1. Host enables handle=0 Legacy LE Adv (Type 16 NearbyInfo, connectable ADV_IND=0x00)
+    uint8_t setCa[10] = { 0x01, 0x05, 0x20, 0x06, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc0 };
+    uint8_t prmCa[19] = { 0x01, 0x06, 0x20, 0x0f, 0x22, 0x01, 0x22, 0x01, 0x00, 0x01, 0,0,0,0,0,0,0, 0x07, 0x00 };
+    uint8_t datCa[36] = { 0x01, 0x08, 0x20, 0x20, 12u, 0x0b, 0xff, 0x4c, 0x00, 0x10, 0x06, 0x48, 0x1d, 0x02, 0xfc, 0x2c, 0x78 };
+    uint8_t enCa[5]   = { 0x01, 0x0a, 0x20, 0x01, 0x01 };
+    hostSendAndAck(setCa, sizeof(setCa), 100u);
+    hostSendAndAck(prmCa, sizeof(prmCa), 102u);
+    hostSendAndAck(datCa, sizeof(datCa), 104u);
+    hostSendAndAck(enCa,  sizeof(enCa),  106u);
+    assert(e.host_legacy_adv.enabled == 1u && e.madv_active_idx == OPD_BT_LEGACY_ADV_SLOT);
+
+    // 2. Host creates & enables handle=2 Multi-Adv (Type 5 AirDrop wake, ADV_NONCONN_IND=0x03)
+    uint8_t crNa[11] = { 0x01, 0x48, 0xfd, 0x07, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xc2 };
+    host.pkts.clear();
+    assert(!opd_bt_process_host_pkt(&e, crNa, sizeof(crNa), 120u, EmitLog::emit, &host));
+    uint8_t inst = host.pkts[0][7];
+    uint8_t prmNa[12] = { 0x01, 0x4a, 0xfd, 0x08, inst, 0x30, 0x00, 0x30, 0x00, 0x03, 0x07, 0x00 };
+    uint8_t datNa[37] = { 0x01, 0x4b, 0xfd, 33u, inst, 24u,
+                          0x17, 0xff, 0x4c, 0x00, 0x05, 0x12, 0x40, 0x54, 0xed, 0xe7, 0x00, 0x00,
+                          0x00, 0x00, 0x03, 0xae, 0xff, 0x37, 0x18, 0xcb, 0x1e, 0xe7, 0xd0, 0x00 };
+    uint8_t enNa[6]   = { 0x01, 0x4d, 0xfd, 0x02, inst, 0x01 };
+    assert(!opd_bt_process_host_pkt(&e, prmNa, sizeof(prmNa), 121u, EmitLog::emit, &host));
+    assert(!opd_bt_process_host_pkt(&e, datNa, sizeof(datNa), 122u, EmitLog::emit, &host));
+    assert(!opd_bt_process_host_pkt(&e, enNa,  sizeof(enNa),  123u, EmitLog::emit, &host));
+
+    // 3. Real macOS 27.3 race: 6ms later, host restarts handle=0 (0x200A=0 -> 0x2008 -> 0x200A=1)!
+    uint8_t disCa[5] = { 0x01, 0x0a, 0x20, 0x01, 0x00 };
+    hostSendAndAck(disCa, sizeof(disCa), 125u);
+    // During the 40ms hold after 0x200A(0), madv_tick must NOT re-enable adv behind host's back!
+    opd_bt_engine_tick(&e, 130u, EmitLog::emit, &host);
+    assert(e.chip_q_count == 0u && e.hw_adv_on == 0u);
+    hostSendAndAck(datCa, sizeof(datCa), 132u);
+    hostSendAndAck(enCa,  sizeof(enCa),  134u);
+    assert(e.madv_active_idx == OPD_BT_LEGACY_ADV_SLOT && e.hw_adv_on == 1u);
+
+    // 4. After OPD_BT_ADV_ROTATE_MS (200ms), engine MUST rotate to handle=2 (Type 5 AirDrop)!
+    uint8_t lastData[31] = {};
+    uint8_t lastType = 0xffu;
+    opd_bt_engine_tick(&e, 134u + OPD_BT_ADV_ROTATE_MS, EmitLog::emit, &host);
+    assert(drainChip(134u + OPD_BT_ADV_ROTATE_MS, lastData, &lastType) >= 4u);
+    assert(e.madv_active_idx == 0u && e.madv_rot_count == 1u);
+    assert(lastType == 0x03u && lastData[4] == 0x05u && lastData[5] == 0x12u);
+
+    // 5. Another OPD_BT_ADV_ROTATE_MS later, engine MUST rotate back to handle=0 (Type 16 NearbyInfo)!
+    opd_bt_engine_tick(&e, 134u + 2u * OPD_BT_ADV_ROTATE_MS, EmitLog::emit, &host);
+    assert(drainChip(134u + 2u * OPD_BT_ADV_ROTATE_MS, lastData, &lastType) >= 4u);
+    assert(e.madv_active_idx == OPD_BT_LEGACY_ADV_SLOT && e.madv_rot_count == 2u);
+    assert(lastType == 0x00u && lastData[4] == 0x10u && lastData[5] == 0x06u);
+
+    // 6. Persistent LE_Create_Connection (0x200D background AirPods auto-connect) MUST NOT freeze
+    //    Multi-Adv rotation! It must skip 0x2005 (which would return 0x0C) and keep rotating 0x200A/2006/2008/200A.
+    uint8_t createConn[29] = { 0x01, 0x0d, 0x20, 25u };
+    createConn[8] = 0x01u; // Initiator_Filter_Policy = 1 (Filter Accept List)
+    assert(opd_bt_process_host_pkt(&e, createConn, sizeof(createConn), 700u, EmitLog::emit, &host));
+    uint8_t csConn[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, 0x0d, 0x20 };
+    opd_bt_process_chip_pkt(&e, csConn, sizeof(csConn), 701u, EmitLog::emit, &host);
+    assert(e.le_conn_creating);
+    opd_bt_engine_tick(&e, 134u + 3u * OPD_BT_ADV_ROTATE_MS + 100u, EmitLog::emit, &host);
+    {
+        uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+        uint32_t len = 0u, cnt = 0u;
+        bool saw2005 = false, saw2008 = false;
+        while (opd_bt_pop_chip_cmd(&e, 850u + cnt * 2u, cmd, &len)) {
+            uint16_t op = opd_bt_rd16(cmd + 1u);
+            if (op == 0x2005u) saw2005 = true;
+            if (op == 0x2008u) { saw2008 = true; memcpy(lastData, cmd + 5u, 31u); }
+            uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, cmd[1], cmd[2], 0x00 };
+            opd_bt_process_chip_pkt(&e, cc, sizeof(cc), 851u + cnt * 2u, EmitLog::emit, &host);
+            cnt++;
+        }
+        assert(!saw2005 && saw2008 && cnt == 4u && e.madv_active_idx == 0u && lastData[4] == 0x05u);
+    }
+
+    // 7. Smart mode (madv_rot_ms == 0): when handle=2 switches from AirDrop Type 5 (0x05) to idle
+    //    AirPlay/NearbyV2 (0x09/0x16), engine MUST park on Type 16 NearbyInfo and stop rotating (0 churn!).
+    uint8_t datIdle[37] = { 0x01, 0x4b, 0xfd, 33u, inst, 12u, 0x0b, 0xff, 0x4c, 0x00, 0x09, 0x06, 0x12, 0x02, 0xc0, 0xa8, 0x01, 0xab };
+    assert(!opd_bt_process_host_pkt(&e, datIdle, sizeof(datIdle), 1500u, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, 1505u, EmitLog::emit, &host);
+    assert(drainChip(1505u, lastData, &lastType) >= 4u);
+    assert(e.madv_ad5_active == 0u && e.madv_active_idx == OPD_BT_LEGACY_ADV_SLOT && lastData[4] == 0x10u);
+    uint32_t rotBeforeIdle = e.madv_rot_count;
+    opd_bt_engine_tick(&e, 5000u, EmitLog::emit, &host);
+    assert(e.chip_q_count == 0u && e.madv_rot_count == rotBeforeIdle);
+
+    // 8. When handle=2 is stopped while active, engine stays on handle=0 with no churn.
+    uint8_t disNa[6] = { 0x01, 0x4d, 0xfd, 0x02, inst, 0x00 };
+    assert(!opd_bt_process_host_pkt(&e, disNa, sizeof(disNa), 5100u, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, 5105u, EmitLog::emit, &host);
+    (void)drainChip(5105u, lastData, &lastType);
+    assert(e.madv_active_idx == OPD_BT_LEGACY_ADV_SLOT);
+    opd_bt_engine_tick(&e, 6000u, EmitLog::emit, &host);
+    assert(e.chip_q_count == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -860,10 +978,11 @@ int main() {
     test_hci_shims_and_soft_rewrite();
     test_lerdy_and_lesec();
     test_ble_multiadv_vsc_translation();
+    test_ble_legacy_plus_multiadv_rotation();
     test_tx_guard_self_heal();
     test_sco_hfp_telemetry();
     test_sco_enh_translation_and_tag28();
     test_hci_scan_serialization_bug3();
-    std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
+    std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Legacy+MultiAdv Rotation + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }

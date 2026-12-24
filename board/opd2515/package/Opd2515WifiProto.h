@@ -776,13 +776,15 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
     wrLe32(out + 0x01cu, peerCaps ? peerCaps : 0x0431u);
     wrLe32(out + 0x020u, 10u); // listen_intval
     if (htSupported) {
-        wrLe32(out + 0x024u, useVht80 ? 0x01efu : 0x01adu); // peer_ht_caps (seq 954: 0x01ef for VHT80)
+        const uint32_t htCaps = useVht80 ? ((vdevId == 1u) ? 0x09efu : 0x01efu) : 0x01adu;
+        wrLe32(out + 0x024u, htCaps);                       // peer_ht_caps (vdev1 bit11=7935B A-MSDU)
         wrLe32(out + 0x028u, 65535u);                       // peer_max_mpdu
         wrLe32(out + 0x02cu, useVht80 ? 4u : 5u);           // mpdu_density (seq 954: 4)
         wrLe32(out + 0x030u, useVht80 ? 0x0fu : 0x0du);     // rate_caps (seq 954: 0x0f)
     }
     wrLe32(out + 0x034u, htSupported ? 2u : 1u);            // peer_nss
-    wrLe32(out + 0x038u, useVht80 ? (useHe160 ? 0x31c001f4u : 0x31c001b0u) : 0u);
+    const uint32_t vhtCaps = useVht80 ? (useHe160 ? 0x31c001f4u : ((vdevId == 1u) ? 0x31c001b1u : 0x31c001b0u)) : 0u;
+    wrLe32(out + 0x038u, vhtCaps);
     uint32_t pmode = 0u;
     if (useHe) {
         if (is5Ghz) {

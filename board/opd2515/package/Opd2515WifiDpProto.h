@@ -168,13 +168,16 @@ constexpr uint32_t kBarWbmIdleListCtrl     = 0x0b4d4cu;
 constexpr uint32_t kWbmLinkDescSize        = 128u; // hal_get_link_desc_size_7750 @ 0x430c78
 constexpr uint32_t kWbmIdleBufBmId         = 1u;   // hal_get_idle_link_bm_id_7750 @ 0x4340a4
 
-// ---- TCL Bank 0 (STA Eth) & Bank 1 (AWDL RAW) & RBM IDs (hal_tx_populate_bank_register_be @ 0x434578) ----
+// ---- TCL Bank 0 (STA Eth), Bank 1 (AWDL RAW), Bank 2 (AWDL NATIVE_WIFI) & RBM IDs ----
 constexpr uint32_t kBarTclBank0            = 0x0c408cu;
 constexpr uint32_t kBarTclBank1            = 0x0c4090u;
+constexpr uint32_t kBarTclBank2            = 0x0c4094u;
 // Bank 0: encap_type=ETHERNET(2<<1=0x4) | addrx_en(1<<10) | addry_en(1<<11) = 0x00000c04
 constexpr uint32_t kTclBank0StaEthVal      = 0x00000c04u;
 // Bank 1: encap_type=RAW(0<<1=0x0) | addrx_en(1<<10) | addry_en(1<<11) = 0x00000c00
 constexpr uint32_t kTclBank1AwdlRawVal     = 0x00000c00u;
+// Bank 2: encap_type=NATIVE_WIFI(1<<1=0x2) | addrx_en(1<<10) | addry_en(1<<11) = 0x00000c02
+constexpr uint32_t kTclBank2AwdlNwifiVal   = 0x00000c02u;
 constexpr uint32_t kRbmTxSw0               = 5u; // WBM2SW_RELEASE[0]
 constexpr uint32_t kRbmRxSw3               = 8u; // WBM2SW_RELEASE[3]
 

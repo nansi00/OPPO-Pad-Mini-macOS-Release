@@ -680,9 +680,12 @@ typedef struct {
 
 /* ---- 4c. Broadcom Multi-Adv VSC (0xFD48..0xFD4E) -> Legacy LE Adv (0x2005..0x200A) ---- */
 #define OPD_BT_MULTI_ADV_MAX    8u
+#define OPD_BT_LEGACY_ADV_SLOT  OPD_BT_MULTI_ADV_MAX /* slot 8 = host legacy 0x2006/2008/200A (handle=0) */
+#define OPD_BT_ADV_SLOTS_TOTAL  (OPD_BT_MULTI_ADV_MAX + 1u)
 #define OPD_BT_CHIP_Q_MAX       16u
 #define OPD_BT_CHIP_Q_PKT_MAX   40u
 #define OPD_BT_ADV_ROTATE_MS    400u
+#define OPD_BT_LEGACY_HOLD_MS   40u
 
 typedef struct {
     uint8_t  used;
@@ -774,8 +777,9 @@ typedef struct {
     uint32_t         chip_err_count;
     uint32_t         chip_err_overflow;
 
-    /* BLE Continuity Multi-Adv translator (0xFD48..0xFD4E -> Legacy LE Adv) */
+    /* BLE Continuity Multi-Adv translator (0xFD48..0xFD4E + host legacy 0x2006/2008/200A -> Legacy LE Adv) */
     OpdBtMultiAdvSlot madv[OPD_BT_MULTI_ADV_MAX];
+    OpdBtMultiAdvSlot host_legacy_adv;
     OpdBtChipCmdSlot  chip_q[OPD_BT_CHIP_Q_MAX];
     uint8_t           chip_q_head;
     uint8_t           chip_q_tail;
@@ -797,6 +801,10 @@ typedef struct {
     uint16_t          intern_inflight_op;
     uint32_t          intern_inflight_ms;
     uint32_t          madv_last_rot_ms;
+    uint32_t          host_adv_hold_until_ms;
+    int32_t           madv_rot_ms;   /* 0 = smart (rotate 400ms only when AirDrop Type 5 active), <0 = pause, >0 = fixed ms */
+    uint8_t           madv_ad5_active;
+    uint32_t          madv_rot_count;
     uint32_t          madv_tx_cmds;
     uint32_t          madv_cc_ok;
     uint32_t          madv_cc_err;
@@ -825,6 +833,7 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     memset(e->lerdy, 0, sizeof(e->lerdy));
     memset(e->lesec, 0, sizeof(e->lesec));
     memset(e->madv, 0, sizeof(e->madv));
+    memset(&e->host_legacy_adv, 0, sizeof(e->host_legacy_adv));
     e->chip_q_head = 0u;
     e->chip_q_tail = 0u;
     e->chip_q_count = 0u;
@@ -841,6 +850,8 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     e->hw_rand_addr_valid = 0u;
     memset(e->hw_rand_addr, 0, sizeof(e->hw_rand_addr));
     e->madv_dirty = 0u;
+    e->madv_active_idx = 0u;
+    e->host_adv_hold_until_ms = 0u;
     e->intern_inflight_op = 0u;
     e->intern_inflight_ms = 0u;
     e->sco_conn_hdl = 0xffffu;
@@ -1205,6 +1216,10 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
                 /* Chip scan is already OFF -> drop redundant internal pause */
                 drop = true;
             }
+        } else if (op == 0x2005u && e->le_conn_creating) {
+            /* BT Core 5.4 §7.8.4: 0x2005 returns 0x0C while LE_Create_Connection (0x200D/0x2043) is pending.
+             * Skip 0x2005 and reuse the chip's existing random address so Multi-Adv rotation keeps running. */
+            drop = true;
         } else if (op == 0x2005u && e->hw_le_scan_on != 0u) {
             /* Never send 0x2005 while HW scan is ON (returns 0x0C): drop & retry cleanly on next tick */
             e->hw_rand_addr_valid = 0u;
@@ -1233,21 +1248,53 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
     return false;
 }
 
+static inline const OpdBtMultiAdvSlot *opd_bt_get_adv_slot(const OpdBtEngine *e, int slot_idx) {
+    if (slot_idx >= 0 && slot_idx < (int)OPD_BT_MULTI_ADV_MAX) return &e->madv[slot_idx];
+    if (slot_idx == (int)OPD_BT_LEGACY_ADV_SLOT) return &e->host_legacy_adv;
+    return NULL;
+}
+
+static inline bool opd_bt_slot_has_apple_type(const OpdBtMultiAdvSlot *s, uint8_t want_type) {
+    if (!s || !s->used || !s->enabled || s->data_len < 6u) return false;
+    uint32_t pos = 0u;
+    const uint32_t dlen = (s->data_len <= 31u) ? (uint32_t)s->data_len : 31u;
+    while (pos + 2u <= dlen) {
+        uint8_t ad_len = s->data[pos];
+        if (ad_len == 0u || pos + 1u + (uint32_t)ad_len > dlen) break;
+        uint8_t ad_type = s->data[pos + 1u];
+        if (ad_type == 0xffu && ad_len >= 5u &&
+            s->data[pos + 2u] == 0x4cu && s->data[pos + 3u] == 0x00u) {
+            uint32_t p = pos + 4u;
+            uint32_t end = pos + 1u + (uint32_t)ad_len;
+            while (p + 2u <= end) {
+                uint8_t ct_type = s->data[p];
+                uint8_t ct_len = s->data[p + 1u];
+                if (ct_type == want_type) return true;
+                if (p + 2u + (uint32_t)ct_len > end) break;
+                p += 2u + (uint32_t)ct_len;
+            }
+        }
+        pos += 1u + (uint32_t)ad_len;
+    }
+    return false;
+}
+
 static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
     if (e->hw_adv_on) {
         const uint8_t dis[5] = { 0x01u, 0x0au, 0x20u, 0x01u, 0x00u };
         (void)opd_bt_push_chip_cmd(e, dis, sizeof(dis));
         e->hw_adv_on = 0u;
     }
-    if (slot_idx < 0 || slot_idx >= (int)OPD_BT_MULTI_ADV_MAX) return;
-    const OpdBtMultiAdvSlot *s = &e->madv[slot_idx];
-    if (!s->used || !s->enabled) return;
+    const OpdBtMultiAdvSlot *s = opd_bt_get_adv_slot(e, slot_idx);
+    if (!s || !s->used || !s->enabled) return;
 
-    /* 1. LE_Set_Random_Address (0x2005) only if instance provided a random address that differs
-     * from chip's current random address. Per BT Core 5.4 §7.8.4, 0x2005 fails with 0x0C
-     * (Command Disallowed) while LE scanning is enabled — pause/resume scan around 0x2005
-     * based on actual chip hw_le_scan_on state! */
-    if (s->has_addr && (!e->hw_rand_addr_valid || memcmp(e->hw_rand_addr, s->addr, 6u) != 0)) {
+    /* 1. LE_Set_Random_Address (0x2005) only if not creating a connection and random addr differs.
+     * Per BT Core 5.4 §7.8.4, 0x2005 fails with 0x0C (Command Disallowed) while LE scanning OR
+     * LE_Create_Connection (0x200D/0x2043 — kept open indefinitely by macOS for background AirPods/
+     * Continuity auto-connect!) is active. 0x2006/2008/2009/200A ARE allowed during 0x200D, so we
+     * only skip 0x2005 when le_conn_creating is true and keep rotating Multi-Adv slots (Type 5 AirDrop!). */
+    if (!e->le_conn_creating && s->has_addr &&
+        (!e->hw_rand_addr_valid || memcmp(e->hw_rand_addr, s->addr, 6u) != 0)) {
         if (e->hw_le_scan_on) {
             const uint8_t scan_off[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x00u, 0x00u };
             (void)opd_bt_push_chip_cmd(e, scan_off, sizeof(scan_off));
@@ -1307,13 +1354,46 @@ static inline void opd_bt_madv_tick(OpdBtEngine *e, uint32_t now_ms) {
         if (e->hw_adv_on) opd_bt_madv_program_slot(e, -1);
         return;
     }
-    if (e->le_conn_creating) return;
-    uint32_t enCnt = 0u;
-    for (uint32_t i = 0; i < OPD_BT_MULTI_ADV_MAX; ++i) {
-        if (e->madv[i].used && e->madv[i].enabled) enCnt++;
+    if (e->host_adv_hold_until_ms != 0u) {
+        if ((int32_t)(now_ms - e->host_adv_hold_until_ms) < 0) return;
+        e->host_adv_hold_until_ms = 0u;
     }
-    bool rotate = (enCnt > 1u && (uint32_t)(now_ms - e->madv_last_rot_ms) >= OPD_BT_ADV_ROTATE_MS);
+    uint32_t madvEn = 0u;
+    int ad5Slot = -1;
+    int nearby16Slot = -1;
+    for (uint32_t i = 0; i < OPD_BT_MULTI_ADV_MAX; ++i) {
+        if (e->madv[i].used && e->madv[i].enabled) {
+            madvEn++;
+            if (ad5Slot < 0 && opd_bt_slot_has_apple_type(&e->madv[i], 0x05u)) ad5Slot = (int)i;
+            if (nearby16Slot < 0 && opd_bt_slot_has_apple_type(&e->madv[i], 0x10u)) nearby16Slot = (int)i;
+        }
+    }
+    uint32_t legacyEn = (e->host_legacy_adv.used && e->host_legacy_adv.enabled) ? 1u : 0u;
+    if (legacyEn) {
+        if (ad5Slot < 0 && opd_bt_slot_has_apple_type(&e->host_legacy_adv, 0x05u)) ad5Slot = (int)OPD_BT_LEGACY_ADV_SLOT;
+        if (nearby16Slot < 0 && opd_bt_slot_has_apple_type(&e->host_legacy_adv, 0x10u)) nearby16Slot = (int)OPD_BT_LEGACY_ADV_SLOT;
+    }
+    e->madv_ad5_active = (ad5Slot >= 0) ? 1u : 0u;
+    uint32_t enCnt = madvEn + legacyEn;
+    /* When only host legacy adv is active and already on-chip, leave it untouched. */
+    if (madvEn == 0u && legacyEn == 1u && e->madv_active_idx == OPD_BT_LEGACY_ADV_SLOT && e->hw_adv_on) {
+        e->madv_dirty = 0u;
+        return;
+    }
+    /* Runtime knob: madv_rot_ms < 0 pauses rotation (only honors explicit dirty updates if needed);
+     * madv_rot_ms == 0 (smart default) rotates every OPD_BT_ADV_ROTATE_MS ONLY while AirDrop Type 5
+     * is active, and parks silently on Type 16 NearbyInfo when idle (0 HCI/coex churn during transfers!). */
+    if (e->madv_rot_ms < 0) {
+        e->madv_dirty = 0u;
+        return;
+    }
+    bool allowRotate = (e->madv_rot_ms > 0) || (ad5Slot >= 0);
+    uint32_t rotPeriod = (e->madv_rot_ms > 0) ? (uint32_t)e->madv_rot_ms : OPD_BT_ADV_ROTATE_MS;
+    if (rotPeriod < 100u) rotPeriod = 100u;
+    bool rotate = (allowRotate && enCnt > 1u && (uint32_t)(now_ms - e->madv_last_rot_ms) >= rotPeriod);
     if (!e->madv_dirty && !rotate) return;
+    bool wasDirty = (e->madv_dirty != 0u);
+    bool advance = rotate || (wasDirty && e->madv_active_idx == OPD_BT_LEGACY_ADV_SLOT && madvEn > 0u);
     e->madv_dirty = 0u;
     e->madv_last_rot_ms = now_ms;
     if (enCnt == 0u) {
@@ -1321,14 +1401,31 @@ static inline void opd_bt_madv_tick(OpdBtEngine *e, uint32_t now_ms) {
         return;
     }
     int pick = -1;
-    uint32_t start = rotate ? ((uint32_t)(e->madv_active_idx + 1u) % OPD_BT_MULTI_ADV_MAX) : (uint32_t)e->madv_active_idx;
-    for (uint32_t k = 0; k < OPD_BT_MULTI_ADV_MAX; ++k) {
-        uint32_t idx = (start + k) % OPD_BT_MULTI_ADV_MAX;
-        if (e->madv[idx].used && e->madv[idx].enabled) {
-            pick = (int)idx;
-            break;
+    if (!allowRotate && enCnt > 1u) {
+        /* Idle smart mode (no AirDrop Type 5): park on Type 16 NearbyInfo (or first enabled slot) */
+        pick = (nearby16Slot >= 0) ? nearby16Slot : -1;
+        if (pick < 0) {
+            for (uint32_t idx = 0; idx < OPD_BT_ADV_SLOTS_TOTAL; ++idx) {
+                const OpdBtMultiAdvSlot *s = opd_bt_get_adv_slot(e, (int)idx);
+                if (s && s->used && s->enabled) { pick = (int)idx; break; }
+            }
+        }
+    } else if (wasDirty && !rotate && ad5Slot >= 0) {
+        /* AirDrop Type 5 just activated/updated: get it on air immediately */
+        pick = ad5Slot;
+    } else {
+        uint32_t start = advance ? ((uint32_t)(e->madv_active_idx + 1u) % OPD_BT_ADV_SLOTS_TOTAL)
+                                 : ((uint32_t)e->madv_active_idx % OPD_BT_ADV_SLOTS_TOTAL);
+        for (uint32_t k = 0; k < OPD_BT_ADV_SLOTS_TOTAL; ++k) {
+            uint32_t idx = (start + k) % OPD_BT_ADV_SLOTS_TOTAL;
+            const OpdBtMultiAdvSlot *s = opd_bt_get_adv_slot(e, (int)idx);
+            if (s && s->used && s->enabled) {
+                pick = (int)idx;
+                break;
+            }
         }
     }
+    if (rotate && pick >= 0) e->madv_rot_count++;
     opd_bt_madv_program_slot(e, pick);
 }
 
@@ -1521,11 +1618,56 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             }
         } else if (op == 0x200bu) {
             opd_bt_chip_q_purge_scan_on(e);
+        } else if (op == 0x2006u && n >= 19u) {
+            e->host_legacy_adv.used = 1u;
+            e->host_legacy_adv.min_int = opd_bt_rd16(p + 4u);
+            e->host_legacy_adv.max_int = opd_bt_rd16(p + 6u);
+            e->host_legacy_adv.adv_type = p[8];
+            e->host_legacy_adv.has_addr = (p[9] == 0x01u) ? 1u : 0u;
+            e->host_legacy_adv.chan_map = p[17];
+            e->host_adv_hold_until_ms = now_ms + OPD_BT_LEGACY_HOLD_MS;
+        } else if (op == 0x2008u && n >= 6u) {
+            uint8_t dl = p[4];
+            if (dl > 31u) dl = 31u;
+            if ((uint32_t)dl > n - 5u) dl = (uint8_t)(n - 5u);
+            e->host_legacy_adv.used = 1u;
+            e->host_legacy_adv.data_len = dl;
+            memset(e->host_legacy_adv.data, 0, sizeof(e->host_legacy_adv.data));
+            if (dl > 0u) memcpy(e->host_legacy_adv.data, p + 5u, dl);
+            e->host_adv_hold_until_ms = now_ms + OPD_BT_LEGACY_HOLD_MS;
+        } else if (op == 0x2009u && n >= 6u) {
+            uint8_t sl = p[4];
+            if (sl > 31u) sl = 31u;
+            if ((uint32_t)sl > n - 5u) sl = (uint8_t)(n - 5u);
+            e->host_legacy_adv.sr_len = sl;
+            memset(e->host_legacy_adv.sr, 0, sizeof(e->host_legacy_adv.sr));
+            if (sl > 0u) memcpy(e->host_legacy_adv.sr, p + 5u, sl);
+            e->host_adv_hold_until_ms = now_ms + OPD_BT_LEGACY_HOLD_MS;
         } else if (op == 0x200au && n >= 5u) {
-            e->hw_adv_on = (p[4] != 0u) ? 1u : 0u;
+            uint8_t en = (p[4] != 0u) ? 1u : 0u;
+            e->hw_adv_on = en;
+            e->host_legacy_adv.used = 1u;
+            e->host_legacy_adv.enabled = en;
+            if (en) {
+                e->madv_active_idx = OPD_BT_LEGACY_ADV_SLOT;
+                e->madv_last_rot_ms = now_ms;
+                e->madv_dirty = 0u;
+                e->host_adv_hold_until_ms = 0u;
+            } else {
+                e->host_adv_hold_until_ms = now_ms + OPD_BT_LEGACY_HOLD_MS;
+                for (uint32_t i = 0; i < OPD_BT_MULTI_ADV_MAX; ++i) {
+                    if (e->madv[i].used && e->madv[i].enabled) {
+                        e->madv_dirty = 1u;
+                        break;
+                    }
+                }
+            }
         } else if (op == 0x2005u && n >= 10u) {
             memcpy(e->hw_rand_addr, p + 4u, 6u);
             e->hw_rand_addr_valid = 1u;
+            memcpy(e->host_legacy_adv.addr, p + 4u, 6u);
+            e->host_legacy_adv.has_addr = 1u;
+            e->host_adv_hold_until_ms = now_ms + OPD_BT_LEGACY_HOLD_MS;
         } else if (op == 0x0c26u && n >= 6u) { /* Write_Voice_Setting */
             e->sco_last_voice_setting = opd_bt_rd16(p + 4u);
         } else if (op == 0x0c2fu && n >= 5u) { /* Write_Synchronous_Flow_Control_Enable */

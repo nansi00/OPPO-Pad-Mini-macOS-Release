@@ -415,7 +415,8 @@ void test_sui_preservation_and_sync_phase_and_rssi_guard() {
     assert(awSeq >= 47462u && awSeq <= 47464u); // real Host Mac PSF was 47463!
     assert(txDown >= 14u && txDown <= 22u);     // real Host Mac PSF was 16 TU!
 
-    // 3. Distant weak neighbor (-89 dBm, metric 523) MUST NOT hijack topMaster or wipe hasMasterSyncPhase!
+    // 3. Distant weak neighbor (-89 dBm, metric 523) & medium-distant neighbor (-71 dBm, metric 540)
+    //    MUST NOT hijack topMaster from close-range desk peer (-33 dBm) or wipe hasMasterSyncPhase!
     const uint8_t farMac[6] = { 0x02, 0xa6, 0xe3, 0x32, 0xf6, 0x11 };
     AwdlBuildActionParams fm = hm;
     fm.srcMac = farMac;
@@ -428,6 +429,41 @@ void test_sui_preservation_and_sync_phase_and_rssi_guard() {
     assert(!st.isMaster && memcmp(st.topMaster, hostMac, 6u) == 0);
     assert(st.hasMasterSyncPhase && st.masterTsfOffsetUs != 0);
 
+    const uint8_t midMac[6] = { 0x92, 0x3e, 0xbb, 0x7b, 0x41, 0xb9 };
+    AwdlBuildActionParams mm = hm;
+    mm.srcMac = midMac;
+    mm.topMasterMetric = 540u;
+    mm.selfMetric = 540u;
+    memcpy(mm.topMaster, midMac, 6u);
+    uint32_t mlen = buildAwdlActionFrame80211(hfrm, sizeof(hfrm), mm);
+    assert(st.onRxActionBody(hfrm + kAwdl80211MgmtHdr, mlen - kAwdl80211MgmtHdr,
+                             midMac, kAwdlBssid, -71, 5745u, 1012950000ULL, 1250ULL) != nullptr);
+    assert(!st.isMaster && memcmp(st.topMaster, hostMac, 6u) == 0);
+    // Single-frame RSSI spike (-71 -> -58) smoothed by EWMA (-67 < -60) still cannot hijack Tier 1!
+    assert(st.onRxActionBody(hfrm + kAwdl80211MgmtHdr, mlen - kAwdl80211MgmtHdr,
+                             midMac, kAwdlBssid, -58, 5745u, 1012960000ULL, 1260ULL) != nullptr);
+    assert(!st.isMaster && memcmp(st.topMaster, hostMac, 6u) == 0);
+
+    // 3b. Relayed 1-hop master (syncAddr != topMaster) MUST still lock hasMasterSyncPhase!
+    {
+        AwdlEngineState rel{};
+        rel.init(selfMac, "CN", 60u);
+        const uint8_t relayMac[6]  = { 0x6e, 0x4b, 0x5a, 0x25, 0x9b, 0x11 };
+        const uint8_t remoteTop[6] = { 0x66, 0xa5, 0x29, 0x1a, 0x64, 0x69 };
+        AwdlBuildActionParams rm = hm;
+        rm.srcMac = relayMac;
+        rm.topMasterMetric = 530u;
+        rm.selfMetric = 65u;
+        rm.distToMaster = 1u;
+        memcpy(rm.topMaster, remoteTop, 6u);
+        uint32_t rlen = buildAwdlActionFrame80211(hfrm, sizeof(hfrm), rm);
+        assert(rel.onRxActionBody(hfrm + kAwdl80211MgmtHdr, rlen - kAwdl80211MgmtHdr,
+                                  relayMac, kAwdlBssid, -40, 5745u, 1010838237ULL, 1000ULL) != nullptr);
+        assert(!rel.isMaster && memcmp(rel.topMaster, remoteTop, 6u) == 0);
+        assert(memcmp(rel.syncAddr, relayMac, 6u) == 0);
+        assert(rel.hasMasterSyncPhase && rel.masterTsfOffsetUs != 0);
+    }
+
     // 4. AW-slot-paced unicast TX check (verified against real Host Mac Infra Priority chanSeq):
     //    Host Mac seq = [56,0,149,0,0,0,0,0, 6,0,149,0,0,0,0,0]; at rxTsf=1010838237 nextAwSeq=47337 -> slot 10 (Ch 149!)
     AwdlPeerEntry *hp = st.findPeer(hostMac);
@@ -436,8 +472,14 @@ void test_sui_preservation_and_sync_phase_and_rssi_guard() {
     memcpy(hp->chanSeq, infraSeq, 16u);
     hp->hasChanSeq = true;
     assert(st.currentChanSeqSlot(1010838237ULL, nullptr) == 10u);
-    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL, 149u) == true);  // slot 10 = Ch 149 -> send NOW
-    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL + 65536ULL, 149u) == false); // slot 11 = 0 -> DEFER!
+    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL, 149u) == true);  // slot 10 = Ch 149 (txDown=39) -> send NOW
+    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL + 28ULL * 1024ULL, 149u) == false); // slot 10 txDown=11 <= 12 before slot 11=0 -> pre-hop guard!
+    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL - 23ULL * 1024ULL, 149u) == false); // slot 10 txDown=62 > 60 after slot 9=0 -> post-hop settle guard!
+    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL + 65536ULL, 149u) == false); // slot 11 = 0 -> DEFER when zeroIsOnChan=false!
+    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL + 65536ULL, 149u, true) == true);  // slot 11 = 0 -> ON-CHANNEL when sameChan (zeroIsOnChan=true)!
+    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL + 28ULL * 1024ULL, 149u, true) == true); // no guard between 149 and 0 when zeroIsOnChan=true!
+    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL - 2ULL * 65536ULL, 149u, true) == false); // slot 8 = Ch 6 -> STILL DEFER when zeroIsOnChan=true!
+    assert(st.isPeerOnChanNow(hostMac, 1010838237ULL - 3ULL * 65536ULL + 28ULL * 1024ULL, 149u, true) == false); // slot 7 (0) txDown=11 <= 12 before slot 8 (Ch 6) -> pre-hop guard!
     assert(st.isPeerOnChanNow(hostMac, 1010838237ULL + 8ULL * 65536ULL, 149u) == true); // slot 2 = Ch 149 -> send NOW!
     assert(st.isPeerOnChanNow(kAwdlBcast, 1010838237ULL + 65536ULL, 149u) == true); // multicast always immediate
 
@@ -501,6 +543,39 @@ void test_sui_preservation_and_sync_phase_and_rssi_guard() {
     assert(em == 2u && cnt == 2u && damsdu.dataRxAmsdu == 2u && damsdu.dataRxBadLlc == 0u);
     assert(lens[0] == 24u && firstBytes[0] == 0xaau);
     assert(lens[1] == 20u && firstBytes[1] == 0xbbu);
+
+    // 6b. Software RAW A-MSDU TX encoder round-trip (5-pkt <=7935B VHT80 full-MTU IPv6)
+    {
+        uint8_t txPkts[5][1514] = {};
+        const uint8_t *txPtrs[5] = {};
+        uint32_t txLens[5] = { 1514u, 1499u, 1514u, 1401u, 1514u }; // mix aligned & unaligned lengths!
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            memcpy(txPkts[i] + 0u, hostMac, 6u);
+            memcpy(txPkts[i] + 6u, selfMac, 6u);
+            txPkts[i][12] = 0x86u; txPkts[i][13] = 0xddu;
+            txPkts[i][14] = 0x60u;
+            txPkts[i][15] = static_cast<uint8_t>(0x10u + i);
+            txPkts[i][txLens[i] - 1u] = static_cast<uint8_t>(0xa0u + i);
+            txPtrs[i] = txPkts[i];
+        }
+        uint8_t rawAm[8192] = {};
+        uint16_t dseq = 100u;
+        uint32_t amLen = encapEthBatchToAwdlRawAmsdu80211(
+            txPtrs, txLens, 5u, kAwdlBssid, 42u, &dseq, rawAm, sizeof(rawAm));
+        assert(amLen > 7400u && amLen <= 7935u);
+        assert(dseq == 105u);
+        assert(rawAm[0] == 0x88u && rawAm[1] == 0x00u && rawAm[24] == 0x80u);
+        AwdlDropCounters dtx = {};
+        uint32_t gotCnt = 0u;
+        uint32_t decN = decapAwdlRaw80211Multi(rawAm, amLen, outEth, sizeof(outEth), &dtx,
+            [&](const uint8_t *e, uint32_t l) {
+                assert(gotCnt < 5u);
+                assert(l == txLens[gotCnt]);
+                assert(memcmp(e, txPkts[gotCnt], l) == 0);
+                gotCnt++;
+            });
+        assert(decN == 5u && gotCnt == 5u && dtx.dataRxAmsdu == 5u && dtx.dataRxBadLlc == 0u && dtx.dataRxBadMagic == 0u);
+    }
 
     // 7. Real Boot #139 Apple MacBook Pro QoS-Data frames with 8B outer RFC-1042 SNAP+Length + 4B FCS:
     //    RAW BAD #1: len=1554 fc=8808 qos=0000 h24..47: 00 00 aa aa 03 00 00 00 05 ec aa aa 03 00 17 f2 08 00 03 04 04 00 00 00
@@ -648,6 +723,75 @@ void test_continuity_service_allowlist_and_priority() {
     assert(pos_drop < pos_comp); // Tier 1 AirDrop strictly precedes Tier 2 companion-link
 }
 
+void test_pure_tcp_ack_coalescing() {
+    auto buildRawTcp = [](uint8_t *out, uint32_t cap,
+                          uint16_t sport, uint16_t dport,
+                          uint32_t seq, uint32_t ack, uint8_t flags,
+                          bool withTsOpt, bool withSackOpt, uint16_t payloadBytes) -> uint32_t {
+        uint8_t eth[256] = {};
+        const uint8_t da[6] = { 0x7a, 0xfc, 0xa8, 0x63, 0x7b, 0x0c };
+        const uint8_t sa[6] = { 0xca, 0xd4, 0x8c, 0x8c, 0x7a, 0x77 };
+        std::memcpy(eth, da, 6u);
+        std::memcpy(eth + 6u, sa, 6u);
+        eth[12] = 0x86u; eth[13] = 0xddu;
+        uint8_t *ip6 = eth + 14u;
+        ip6[0] = 0x60u;
+        ip6[6] = 6u; // TCP
+        ip6[7] = 64u;
+        ip6[8] = 0xfeu; ip6[9] = 0x80u; ip6[23] = 0x01u;
+        ip6[24] = 0xfeu; ip6[25] = 0x80u; ip6[39] = 0x02u;
+
+        uint8_t *tcp = ip6 + 40u;
+        uint32_t optLen = 0u;
+        if (withTsOpt) {
+            // NOP, NOP, Timestamps (kind=8, len=10)
+            tcp[20] = 1u; tcp[21] = 1u; tcp[22] = 8u; tcp[23] = 10u;
+            optLen = 12u;
+        } else if (withSackOpt) {
+            // NOP, NOP, SACK (kind=5, len=10)
+            tcp[20] = 1u; tcp[21] = 1u; tcp[22] = 5u; tcp[23] = 10u;
+            optLen = 12u;
+        }
+        const uint32_t tcpHdrLen = 20u + optLen;
+        const uint16_t ip6PayLen = static_cast<uint16_t>(tcpHdrLen + payloadBytes);
+        wrBe16(ip6 + 4u, ip6PayLen);
+        wrBe16(tcp + 0u, sport);
+        wrBe16(tcp + 2u, dport);
+        tcp[4] = static_cast<uint8_t>(seq >> 24); tcp[5] = static_cast<uint8_t>(seq >> 16);
+        tcp[6] = static_cast<uint8_t>(seq >> 8);  tcp[7] = static_cast<uint8_t>(seq);
+        tcp[8] = static_cast<uint8_t>(ack >> 24); tcp[9] = static_cast<uint8_t>(ack >> 16);
+        tcp[10] = static_cast<uint8_t>(ack >> 8); tcp[11] = static_cast<uint8_t>(ack);
+        tcp[12] = static_cast<uint8_t>((tcpHdrLen / 4u) << 4);
+        tcp[13] = flags;
+        uint32_t ethLen = 14u + 40u + ip6PayLen;
+        return encapEthToAwdlRaw80211(eth, ethLen, kAwdlBssid, 1u, 1u, out, cap);
+    };
+
+    uint8_t f1[256] = {}, f2[256] = {}, fDup[256] = {}, fSack[256] = {}, fData[256] = {}, fSyn[256] = {}, fPort[256] = {};
+    uint32_t l1    = buildRawTcp(f1,    sizeof(f1),    8770, 52690, 1000, 0x00001000u, 0x10u, true,  false, 0u);
+    uint32_t l2    = buildRawTcp(f2,    sizeof(f2),    8770, 52690, 1000, 0x00002000u, 0x10u, true,  false, 0u);
+    uint32_t lDup  = buildRawTcp(fDup,  sizeof(fDup),  8770, 52690, 1000, 0x00001000u, 0x10u, true,  false, 0u);
+    uint32_t lSack = buildRawTcp(fSack, sizeof(fSack), 8770, 52690, 1000, 0x00003000u, 0x10u, false, true,  0u);
+    uint32_t lData = buildRawTcp(fData, sizeof(fData), 8770, 52690, 1000, 0x00003000u, 0x10u, true,  false, 12u);
+    uint32_t lSyn  = buildRawTcp(fSyn,  sizeof(fSyn),  8770, 52690, 1000, 0x00003000u, 0x12u, true,  false, 0u);
+    uint32_t lPort = buildRawTcp(fPort, sizeof(fPort), 8770, 52691, 1000, 0x00003000u, 0x10u, true,  false, 0u);
+
+    assert(canSupersedeAwdlPureTcpAck(f1, l1, f2, l2));       // advancing pure ACK -> coalesce
+    assert(!canSupersedeAwdlPureTcpAck(f2, l2, f1, l1));      // older ACK -> never supersede
+    assert(!canSupersedeAwdlPureTcpAck(f1, l1, fDup, lDup));  // dup-ACK -> preserve for Fast Retransmit
+    assert(!canSupersedeAwdlPureTcpAck(f1, l1, fSack, lSack));// SACK option -> preserve
+    assert(!canSupersedeAwdlPureTcpAck(f1, l1, fData, lData));// payload ACK -> preserve
+    assert(!canSupersedeAwdlPureTcpAck(f1, l1, fSyn, lSyn));  // SYN+ACK -> preserve
+    assert(!canSupersedeAwdlPureTcpAck(f1, l1, fPort, lPort));// different flow -> preserve
+
+    // Wraparound test across 0xffffffff -> 0x00000100
+    uint8_t fw1[256] = {}, fw2[256] = {};
+    uint32_t lw1 = buildRawTcp(fw1, sizeof(fw1), 8770, 52690, 1000, 0xffffff00u, 0x10u, false, false, 0u);
+    uint32_t lw2 = buildRawTcp(fw2, sizeof(fw2), 8770, 52690, 1000, 0x00000100u, 0x10u, false, false, 0u);
+    assert(canSupersedeAwdlPureTcpAck(fw1, lw1, fw2, lw2));
+    assert(!canSupersedeAwdlPureTcpAck(fw2, lw2, fw1, lw1));
+}
+
 } // namespace
 
 int main() {
@@ -659,6 +803,7 @@ int main() {
     test_iouc_ring_and_core_ioctls();
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();
+    test_pure_tcp_ack_coalescing();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;
 }
